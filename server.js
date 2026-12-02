@@ -275,11 +275,12 @@ app.post('/api/documents/:id/restore', auth, need('admin', 'doc_controller'), wr
   await audit(req.user.id, 'document_restore', d.code + ' - ' + d.title); res.json({ ok: true });
 }));
 app.get('/api/trash', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
-  const pid = +req.query.project; if (!pid) return res.json({ documents: [], folders: [] });
+  const pid = +req.query.project; if (!pid) return res.json({ documents: [], folders: [], prs: [] });
   const documents = await q(`SELECT d.id, d.code, d.title, d.type, d.discipline, d.current_rev, d.response, d.deleted_at, u.full_name deleted_by_name,
     (SELECT COUNT(*)::int FROM versions v WHERE v.document_id=d.id) files FROM documents d LEFT JOIN users u ON u.id=d.deleted_by WHERE d.project_id=$1 AND d.deleted_at IS NOT NULL ORDER BY d.deleted_at DESC`, [pid]);
   const folders = await q(`SELECT f.id, f.name, f.deleted_at, u.full_name deleted_by_name FROM folders f LEFT JOIN users u ON u.id=f.deleted_by WHERE f.project_id=$1 AND f.deleted_at IS NOT NULL ORDER BY f.deleted_at DESC`, [pid]);
-  res.json({ documents, folders });
+  const prs = await q(`SELECT p.id, p.number, p.category, to_char(p.pr_date,'YYYY-MM-DD') pr_date, p.deleted_at, u.full_name deleted_by_name FROM purchase_requests p LEFT JOIN users u ON u.id=p.deleted_by WHERE p.project_id=$1 AND p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC`, [pid]);
+  res.json({ documents, folders, prs });
 }));
 app.post('/api/folders/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const f = await one('SELECT * FROM folders WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!f) return res.status(404).json({ error: 'غير موجود' });
@@ -379,6 +380,78 @@ app.get('/api/backup', auth, need('admin'), wrap(async (req, res) => {
   res.setHeader('Content-Disposition', 'attachment; filename="talco-backup-' + new Date().toISOString().slice(0, 10) + '.json"'); res.json(data);
 }));
 // nightly metadata backup to Drive (a keep-awake pinger on the free host keeps this timer alive)
+
+// ---------- Purchase requests ----------
+const PR_STATUS = ['draft', 'sent', 'received'];
+const PR_ROLES = ['admin', 'doc_controller', 'engineer'];
+const num = v => { const n = parseFloat(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/[^\d.\-]/g, '')); return Number.isFinite(n) ? n : null; };
+const cleanItems = items => (Array.isArray(items) ? items : []).map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 1000), unit: String(i.unit || '').slice(0, 40), qty: num(i.qty), price: num(i.price) })).filter(i => i.desc.trim() || i.ref.trim() || i.qty != null || i.price != null).slice(0, 200);
+const prTotals = items => { let sub = 0, priced = false; for (const i of items) if (i.qty != null && i.price != null) { sub += i.qty * i.price; priced = true; } const r2 = x => Math.round(x * 100) / 100; return priced ? { sub: r2(sub), vat: r2(sub * 0.15), total: r2(sub * 1.15) } : null; };
+const PRSEL = `SELECT p.id, p.project_id, p.number, p.category, to_char(p.pr_date,'YYYY-MM-DD') pr_date, p.requester_id, p.requester_name, p.requester_title, p.supplier, p.manager, p.notes, p.status, p.items, p.discipline, p.created_at, p.updated_at, pr.name project_name, pr.code project_code FROM purchase_requests p JOIN projects pr ON pr.id=p.project_id`;
+const DCODE = { ELEC: 'كهرباء', MECH: 'ميكانيكا', ARCH: 'معماري', STR: 'إنشائي', CIV: 'مدني', GEN: 'عام' };
+const prOut = r => ({ ...r, discipline: r.discipline || DCODE[String(r.number).split('-')[1]] || '', items: typeof r.items === 'string' ? JSON.parse(r.items) : r.items, totals: prTotals(typeof r.items === 'string' ? JSON.parse(r.items) : r.items) });
+app.get('/api/projects/:id/pr-suggest', auth, wrap(async (req, res) => {
+  const pid = +req.params.id; const col = async c => (await q(`SELECT ${c} v FROM purchase_requests WHERE project_id=$1 AND deleted_at IS NULL AND COALESCE(${c},'')<>'' GROUP BY ${c} ORDER BY COUNT(*) DESC, ${c} LIMIT 100`, [pid])).map(r => r.v);
+  const units = (await q(`SELECT i->>'unit' v FROM purchase_requests p, jsonb_array_elements(p.items) i WHERE p.project_id=$1 AND p.deleted_at IS NULL AND COALESCE(i->>'unit','')<>'' GROUP BY 1 ORDER BY COUNT(*) DESC, 1 LIMIT 60`, [pid])).map(r => r.v);
+  const last = await one(`SELECT number, discipline, requester_title FROM purchase_requests WHERE requester_id=$1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 1`, [req.user.id]);
+  res.json({ categories: await col('category'), suppliers: await col('supplier'), managers: await col('manager'), titles: await col('requester_title'), units, last_title: last && last.requester_title || '', last_disc: last && (String(last.number).split('-')[1] || '') || '', last_discipline: last && (last.discipline || DCODE[String(last.number).split('-')[1]]) || '' });
+}));
+app.get('/api/projects/:id/pr-next', auth, wrap(async (req, res) => {
+  const pr = await one('SELECT code FROM projects WHERE id=$1', [+req.params.id]); if (!pr) return res.status(404).json({ error: 'غير موجود' });
+  const disc = String(req.query.disc || 'GEN').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || 'GEN'; const prefix = `${pr.code}-${disc}-`;
+  const rows = await q(`SELECT number FROM purchase_requests WHERE project_id=$1 AND number LIKE $2`, [+req.params.id, prefix.replace(/[%_]/g, '') + '%']);
+  let mx = 0; for (const r of rows) { const m = String(r.number).slice(prefix.length).match(/^(\d+)$/); if (m) mx = Math.max(mx, +m[1]); }
+  res.json({ number: prefix + String(mx + 1).padStart(3, '0') });
+}));
+app.get('/api/purchase-requests', auth, wrap(async (req, res) => {
+  const w = ['p.deleted_at IS NULL'], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
+  if (req.query.project) add('p.project_id=?', +req.query.project); if (req.query.category) add('p.category=?', req.query.category); if (req.query.status) add('p.status=?', req.query.status); if (req.query.requester) add('p.requester_name=?', req.query.requester);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.from || '')) add('p.pr_date>=?::date', req.query.from); if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.to || '')) add('p.pr_date<=?::date', req.query.to);
+  if (req.query.q) { a.push('%' + String(req.query.q).trim() + '%'); w.push(`(ar_norm(p.number) LIKE ar_norm($${a.length}) OR ar_norm(p.category) LIKE ar_norm($${a.length}) OR ar_norm(p.supplier) LIKE ar_norm($${a.length}) OR ar_norm(p.requester_name) LIKE ar_norm($${a.length}) OR ar_norm(p.items::text) LIKE ar_norm($${a.length}))`); }
+  const SORTS = { date: 'p.pr_date', number: 'p.number', category: 'p.category', updated: 'p.updated_at', created: 'p.id' };
+  const ord = `${SORTS[req.query.sort] || 'p.pr_date'} ${req.query.dir === 'asc' ? 'ASC' : 'DESC'}, p.id DESC`;
+  res.json((await q(`${PRSEL} WHERE ${w.join(' AND ')} ORDER BY ${ord} LIMIT 500`, a)).map(prOut));
+}));
+app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); res.json(prOut(r)); }));
+const prFields = (b, req) => {
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(b.pr_date || '') ? b.pr_date : new Date().toISOString().slice(0, 10);
+  return { number: String(b.number || '').trim().slice(0, 60), category: String(b.category || '').trim().slice(0, 120), pr_date: date, requester_name: String(b.requester_name || req.user.full_name).trim().slice(0, 120), requester_title: String(b.requester_title || '').trim().slice(0, 120), supplier: String(b.supplier || '').trim().slice(0, 300), manager: String(b.manager || '').trim().slice(0, 120), notes: String(b.notes || '').trim().slice(0, 2000), discipline: String(b.discipline || '').trim().slice(0, 60), status: PR_STATUS.includes(b.status) ? b.status : 'draft', items: JSON.stringify(cleanItems(b.items)) };
+};
+app.post('/api/purchase-requests', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const pid = +req.body.project_id; if (!pid || !(await one('SELECT id FROM projects WHERE id=$1', [pid]))) return res.status(400).json({ error: 'اختر المشروع' });
+  const f = prFields(req.body, req); if (!f.number) return res.status(400).json({ error: 'رقم الطلب مطلوب' }); if (!f.category) return res.status(400).json({ error: 'نوع الطلب مطلوب' });
+  if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL', [pid, f.number])) return res.status(400).json({ error: 'رقم الطلب مستخدم من قبل' });
+  const r = await one(`INSERT INTO purchase_requests(project_id,number,category,pr_date,requester_id,requester_name,requester_title,supplier,manager,notes,status,items,created_by,discipline) VALUES($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$5,$13) RETURNING id`, [pid, f.number, f.category, f.pr_date, req.user.id, f.requester_name, f.requester_title, f.supplier, f.manager, f.notes, f.status, f.items, f.discipline]);
+  await audit(req.user.id, 'pr_create', f.number + ' - ' + f.category); res.json({ id: r.id });
+}));
+app.patch('/api/purchase-requests/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const cur = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!cur) return res.status(404).json({ error: 'غير موجود' });
+  const f = prFields({ ...req.body, requester_name: req.body.requester_name || cur.requester_name }, req); if (!f.number) return res.status(400).json({ error: 'رقم الطلب مطلوب' }); if (!f.category) return res.status(400).json({ error: 'نوع الطلب مطلوب' });
+  if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL AND id<>$3', [cur.project_id, f.number, cur.id])) return res.status(400).json({ error: 'رقم الطلب مستخدم من قبل' });
+  await q(`UPDATE purchase_requests SET number=$2,category=$3,pr_date=$4::date,requester_name=$5,requester_title=$6,supplier=$7,manager=$8,notes=$9,status=$10,items=$11::jsonb,discipline=$12,updated_at=now() WHERE id=$1`, [cur.id, f.number, f.category, f.pr_date, f.requester_name, f.requester_title, f.supplier, f.manager, f.notes, f.status, f.items, f.discipline]);
+  await audit(req.user.id, f.status !== cur.status ? 'pr_status' : 'pr_edit', f.number + (f.status !== cur.status ? ' → ' + f.status : '')); res.json({ ok: true });
+}));
+app.post('/api/purchase-requests/:id/duplicate', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  const pr = await one('SELECT code FROM projects WHERE id=$1', [c.project_id]); const m = String(c.number).match(/^(.*-)(\d+)$/); const prefix = m ? m[1] : `${pr.code}-GEN-`;
+  const rows = await q('SELECT number FROM purchase_requests WHERE project_id=$1 AND number LIKE $2', [c.project_id, prefix.replace(/[%_]/g, '') + '%']); let mx = 0; for (const r of rows) { const mm = String(r.number).slice(prefix.length).match(/^(\d+)$/); if (mm) mx = Math.max(mx, +mm[1]); }
+  const number = prefix + String(mx + 1).padStart(m ? m[2].length : 3, '0'); const items = typeof c.items === 'string' ? c.items : JSON.stringify(c.items);
+  const r = await one(`INSERT INTO purchase_requests(project_id,number,category,pr_date,requester_id,requester_name,requester_title,supplier,manager,notes,status,items,created_by,discipline) VALUES($1,$2,$3,CURRENT_DATE,$4,$5,$6,$7,$8,$9,'draft',$10::jsonb,$4,$11) RETURNING id`, [c.project_id, number, c.category, req.user.id, req.user.full_name, c.requester_title, c.supplier, c.manager, c.notes, items, c.discipline || DCODE[String(c.number).split('-')[1]] || null]);
+  await audit(req.user.id, 'pr_duplicate', c.number + ' → ' + number); res.json({ id: r.id, number });
+}));
+app.delete('/api/purchase-requests/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  await q('UPDATE purchase_requests SET deleted_at=now(), deleted_by=$2 WHERE id=$1', [c.id, req.user.id]); await audit(req.user.id, 'pr_trash', c.number); res.json({ ok: true });
+}));
+app.post('/api/purchase-requests/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  let number = c.number; if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL', [c.project_id, number])) number += ' (مستعاد)';
+  await q('UPDATE purchase_requests SET deleted_at=NULL, deleted_by=NULL, number=$2 WHERE id=$1', [c.id, number]); await audit(req.user.id, 'pr_restore', number); res.json({ ok: true });
+}));
+app.delete('/api/purchase-requests/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  await q('DELETE FROM purchase_requests WHERE id=$1', [c.id]); await audit(req.user.id, 'pr_purge', c.number); res.json({ ok: true });
+}));
 const nightly = async () => { try { if (await storage.backupToDrive(`talco-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await require('./backup').exportAll()))) console.log('backup uploaded'); } catch (e) { console.error('backup failed', e.message); } };
 if (require.main === module && process.env.NODE_ENV === 'production') { setTimeout(nightly, 60000); setInterval(nightly, 24 * 3600 * 1000); }
 
