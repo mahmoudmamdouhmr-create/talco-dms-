@@ -154,13 +154,13 @@ app.patch('/api/projects/:id', auth, need('admin', 'doc_controller'), wrap(async
   await q('UPDATE projects SET name=$1, client=$2, description=$3 WHERE id=$4', [String(name).trim(), client || null, description || null, +req.params.id]);
   await audit(req.user.id, 'project_edit', String(name)); res.json({ ok: true });
 }));
-app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id) own FROM folders f WHERE project_id=$1 ORDER BY sort, id`, [+req.params.id]))));
+app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id AND d.deleted_at IS NULL) own FROM folders f WHERE f.deleted_at IS NULL AND project_id=$1 ORDER BY sort, id`, [+req.params.id]))));
 app.get('/api/projects/:id/auto-folder', auth, wrap(async (req, res) => res.json({ id: await autoFolder(+req.params.id, req.query.type, req.query.discipline) })));
 app.post('/api/projects/:id/folders', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const name = String(req.body.name || '').trim().slice(0, 80); if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
   const pid = +req.params.id; const par = req.body.parent_id ? +req.body.parent_id : null;
   if (par && !(await one('SELECT id FROM folders WHERE id=$1 AND project_id=$2', [par, pid]))) return res.status(400).json({ error: 'المجلد الأب غير موجود' });
-  if (await one('SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NOT DISTINCT FROM $2 AND name=$3', [pid, par, name])) return res.status(400).json({ error: 'يوجد مجلد بنفس الاسم في هذا المكان' });
+  if (await one('SELECT id FROM folders WHERE deleted_at IS NULL AND project_id=$1 AND parent_id IS NOT DISTINCT FROM $2 AND name=$3', [pid, par, name])) return res.status(400).json({ error: 'يوجد مجلد بنفس الاسم في هذا المكان' });
   const mx = await one('SELECT COALESCE(MAX(sort),$3) m FROM folders WHERE project_id=$1 AND parent_id IS NOT DISTINCT FROM $2', [pid, par, par ? 0 : 99]);
   const r = await one('INSERT INTO folders(project_id,parent_id,name,sort) VALUES($1,$2,$3,$4) RETURNING id', [pid, par, name, mx.m + 1]);
   await audit(req.user.id, 'folder_create', name); res.json({ id: r.id });
@@ -174,9 +174,9 @@ app.patch('/api/folders/:id', auth, need('admin', 'doc_controller'), wrap(async 
 }));
 app.delete('/api/folders/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const f = await customFolder(+req.params.id); if (!f) return res.status(404).json({ error: 'غير موجود' }); if (f.sys) return res.status(400).json({ error: 'لا يمكن حذف مجلدات النظام' });
-  if (await one('SELECT id FROM folders WHERE parent_id=$1 LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مجلدات فرعية. احذفها أو انقلها أولاً' });
-  if (await one('SELECT id FROM documents WHERE folder_id=$1 LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مستندات. انقلها أو احذفها أولاً' });
-  await q('DELETE FROM folders WHERE id=$1', [f.id]); await audit(req.user.id, 'folder_delete', f.name); res.json({ ok: true });
+  if (await one('SELECT id FROM folders WHERE parent_id=$1 AND deleted_at IS NULL LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مجلدات فرعية. احذفها أو انقلها أولاً' });
+  if (await one('SELECT id FROM documents WHERE folder_id=$1 AND deleted_at IS NULL LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مستندات. انقلها أو احذفها أولاً' });
+  await q('UPDATE folders SET deleted_at=now(), deleted_by=$2 WHERE id=$1', [f.id, req.user.id]); await audit(req.user.id, 'folder_trash', f.name); res.json({ ok: true });
 }));
 
 
@@ -197,7 +197,7 @@ const stash = async f => {
 const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(document_id,rev,original_name,backend,storage_key,size,mime,note,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
   [docId, rev, s.orig, s.backend, s.key, s.size, s.mime, note || null, uid]);
 app.get('/api/documents', auth, wrap(async (req, res) => {
-  const { project, folder, q: qs, type, status, response } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
+  const { project, folder, q: qs, type, status, response } = req.query; const w = ['d.deleted_at IS NULL'], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
   if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); w.push(`d.folder_id IN ${SUBTREE('$' + a.length)}`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
   if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${String(qs).replace(/[\\%_]/g, c => '\\' + c)}%`); const n = 'ar_norm($' + a.length + ')'; w.push(`(ar_norm(d.title) LIKE ${n} OR ar_norm(d.code) LIKE ${n} OR ar_norm(d.description) LIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND ar_norm(v.original_name) LIKE ${n}))`); }
@@ -206,7 +206,7 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
 }));
 app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
-  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND folder_id IN ${SUBTREE('$' + a.length)}`; }
+  const a = [+req.params.id]; let w = 'deleted_at IS NULL AND project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND folder_id IN ${SUBTREE('$' + a.length)}`; }
   res.json(await q(`SELECT type, COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2,3`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
@@ -257,11 +257,44 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   await audit(req.user.id, b.move ? 'document_move' : 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nrev !== d.current_rev ? ' rev ' + d.current_rev + ' -> ' + nrev : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
 }));
 app.delete('/api/documents/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
-  const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
+  const d = await one('SELECT * FROM documents WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
+  await q('UPDATE documents SET deleted_at=now(), deleted_by=$2 WHERE id=$1', [d.id, req.user.id]);
+  await audit(req.user.id, 'document_trash', d.code + ' - ' + d.title); res.json({ ok: true });
+}));
+app.post('/api/documents/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const d = await one('SELECT * FROM documents WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
+  let fid = d.folder_id; const f = fid && await one('SELECT id FROM folders WHERE id=$1 AND deleted_at IS NULL', [fid]);
+  if (!f) fid = await autoFolder(d.project_id, d.type, d.discipline);
+  await q('UPDATE documents SET deleted_at=NULL, deleted_by=NULL, folder_id=$2, updated_at=now() WHERE id=$1', [d.id, fid]);
+  await audit(req.user.id, 'document_restore', d.code + ' - ' + d.title); res.json({ ok: true });
+}));
+app.get('/api/trash', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const pid = +req.query.project; if (!pid) return res.json({ documents: [], folders: [] });
+  const documents = await q(`SELECT d.id, d.code, d.title, d.type, d.discipline, d.current_rev, d.response, d.deleted_at, u.full_name deleted_by_name,
+    (SELECT COUNT(*)::int FROM versions v WHERE v.document_id=d.id) files FROM documents d LEFT JOIN users u ON u.id=d.deleted_by WHERE d.project_id=$1 AND d.deleted_at IS NOT NULL ORDER BY d.deleted_at DESC`, [pid]);
+  const folders = await q(`SELECT f.id, f.name, f.deleted_at, u.full_name deleted_by_name FROM folders f LEFT JOIN users u ON u.id=f.deleted_by WHERE f.project_id=$1 AND f.deleted_at IS NOT NULL ORDER BY f.deleted_at DESC`, [pid]);
+  res.json({ documents, folders });
+}));
+app.post('/api/folders/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const f = await one('SELECT * FROM folders WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!f) return res.status(404).json({ error: 'غير موجود' });
+  const par = f.parent_id && await one('SELECT id FROM folders WHERE id=$1 AND deleted_at IS NULL', [f.parent_id]);
+  const pid = par ? par.id : null; let name = f.name;
+  if (await one('SELECT id FROM folders WHERE deleted_at IS NULL AND project_id=$1 AND parent_id IS NOT DISTINCT FROM $2 AND name=$3', [f.project_id, pid, name])) name += ' (مستعاد)';
+  await q('UPDATE folders SET deleted_at=NULL, deleted_by=NULL, parent_id=$2, name=$3 WHERE id=$1', [f.id, pid, name]);
+  await audit(req.user.id, 'folder_restore', name); res.json({ ok: true });
+}));
+app.delete('/api/folders/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const f = await one('SELECT * FROM folders WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!f) return res.status(404).json({ error: 'غير موجود' });
+  if (await one('SELECT id FROM documents WHERE folder_id=$1', [f.id])) await q('UPDATE documents SET folder_id=NULL WHERE folder_id=$1', [f.id]);
+  await q('UPDATE folders SET parent_id=NULL WHERE parent_id=$1', [f.id]);
+  await q('DELETE FROM folders WHERE id=$1', [f.id]); await audit(req.user.id, 'folder_purge', f.name); res.json({ ok: true });
+}));
+app.delete('/api/documents/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d || !d.deleted_at) return res.status(404).json({ error: 'غير موجود' });
   const vs = await q('SELECT backend, storage_key FROM versions WHERE document_id=$1', [d.id]); let failed = 0;
   for (const v of vs) { try { await storage.remove(v); } catch (e) { failed++; console.error('file delete failed', d.code, e.message); } }
   await tx(async t => { await t('DELETE FROM reviews WHERE document_id=$1', [d.id]); await t('DELETE FROM notifications WHERE document_id=$1', [d.id]); await t('DELETE FROM versions WHERE document_id=$1', [d.id]); await t('DELETE FROM documents WHERE id=$1', [d.id]); });
-  await audit(req.user.id, 'document_delete', d.code + ' - ' + d.title + ' (' + vs.length + ' files' + (failed ? ', ' + failed + ' failed to delete from storage' : '') + ')'); res.json({ ok: true, files: vs.length, failed });
+  await audit(req.user.id, 'document_purge', d.code + ' - ' + d.title + ' (' + vs.length + ' files' + (failed ? ', ' + failed + ' failed to delete from storage' : '') + ')'); res.json({ ok: true, files: vs.length, failed });
 }));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
