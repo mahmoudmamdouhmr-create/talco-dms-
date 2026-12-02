@@ -677,6 +677,40 @@ app.post('/api/dn-pdf', auth, wrap(async (req, res) => {
   res.set('Content-Type', 'application/pdf'); res.send(pdf);
 }));
 
+// ---- one-shot admin task: purge a project by name/code (set PURGE_PROJECT env, redeploy, then unset) ----
+if (process.env.PURGE_PROJECT) (async () => {
+  try {
+    await require('./db').ready;
+    const needle = String(process.env.PURGE_PROJECT).trim();
+    const p = await one('SELECT * FROM projects WHERE name=$1 OR code=$1', [needle]);
+    if (!p) { console.log('PURGE_PROJECT: not found:', needle); return; }
+    const docs = await q('SELECT id,code,title FROM documents WHERE project_id=$1', [p.id]);
+    const vers = await q('SELECT v.backend,v.storage_key FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.project_id=$1 AND v.storage_key IS NOT NULL', [p.id]);
+    const prs = await q('SELECT id,number FROM purchase_requests WHERE project_id=$1', [p.id]);
+    const dns = await q('SELECT id,serial FROM delivery_notes WHERE project_id=$1', [p.id]);
+    const attRows = await q(`SELECT att_backend b, att_key k FROM purchase_requests WHERE project_id=$1 AND att_key IS NOT NULL UNION ALL SELECT backend, storage_key FROM pr_versions v JOIN purchase_requests p2 ON p2.id=v.pr_id WHERE p2.project_id=$1 AND v.storage_key IS NOT NULL UNION ALL SELECT backend, storage_key FROM dn_versions v JOIN delivery_notes d2 ON d2.id=v.dn_id WHERE d2.project_id=$1 AND v.storage_key IS NOT NULL`, [p.id]);
+    console.log(`PURGE_PROJECT: "${p.name}" (${p.code}) id=${p.id} → documents=${docs.length} files=${vers.length + attRows.length} purchase_requests=${prs.length} delivery_notes=${dns.length}`);
+    console.log('PURGE_PROJECT documents:', JSON.stringify(docs.map(d => d.code + ' ' + d.title)));
+    console.log('PURGE_PROJECT purchase_requests:', JSON.stringify(prs.map(r => r.number)), 'delivery_notes:', JSON.stringify(dns.map(r => r.serial)));
+    let removed = 0, failed = 0;
+    for (const v of [...vers, ...attRows.map(a => ({ backend: a.b, storage_key: a.k }))]) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); removed++; } catch (e) { failed++; console.error('PURGE_PROJECT file remove failed:', e.message); } }
+    await q('DELETE FROM notifications WHERE document_id IN (SELECT id FROM documents WHERE project_id=$1)', [p.id]);
+    await q('DELETE FROM reviews WHERE document_id IN (SELECT id FROM documents WHERE project_id=$1)', [p.id]);
+    await q('DELETE FROM versions WHERE document_id IN (SELECT id FROM documents WHERE project_id=$1)', [p.id]);
+    await q('DELETE FROM documents WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM pr_versions WHERE pr_id IN (SELECT id FROM purchase_requests WHERE project_id=$1)', [p.id]);
+    await q('DELETE FROM purchase_requests WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM dn_versions WHERE dn_id IN (SELECT id FROM delivery_notes WHERE project_id=$1)', [p.id]);
+    await q('DELETE FROM delivery_notes WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM folders WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM counters WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM systems WHERE project_id=$1', [p.id]);
+    await q('DELETE FROM projects WHERE id=$1', [p.id]);
+    await audit(null, 'project_purge', `${p.name} (${p.code}): ${docs.length} مستند، ${prs.length} طلب شراء، ${dns.length} إذن استلام، ملفات ${removed}${failed ? '، فشل ' + failed : ''}`);
+    console.log(`PURGE_PROJECT: done. files removed=${removed} failed=${failed}`);
+  } catch (e) { console.error('PURGE_PROJECT failed:', e.message); }
+})();
+
 const nightly = async () => { try { if (await storage.backupToDrive(`talco-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await require('./backup').exportAll()))) console.log('backup uploaded'); } catch (e) { console.error('backup failed', e.message); } };
 if (require.main === module && process.env.NODE_ENV === 'production') { setTimeout(nightly, 60000); setInterval(nightly, 24 * 3600 * 1000); }
 
