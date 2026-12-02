@@ -16,6 +16,12 @@ app.get(['/', '/index.html'], (req, res) => {
 });
 app.use(express.static(path.join(__dirname, 'public')));
 const one = async (s, p) => (await q(s, p))[0];
+const autoFolder = async (pid, type, disc) => {
+  const sec = ['SD', 'DWG'].includes(type) ? 0 : 1;
+  const top = await one('SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NULL ORDER BY sort, id OFFSET $2 LIMIT 1', [pid, sec]); if (!top) return null;
+  const sub = disc ? await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2 ORDER BY id LIMIT 1', [top.id, disc]) : null;
+  return (sub || top).id;
+};
 
 // ---------- helpers ----------
 const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
@@ -153,10 +159,11 @@ app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wra
   if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
   const s = await stash(req.file);
+  const af = folder_id ? +folder_id : await autoFolder(+project_id, type, discipline);
   const r = await tx(async t => {
     const code = await nextCode(t, +project_id, type);
     const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,0,$8,$9) RETURNING id',
-      [+project_id, folder_id ? +folder_id : null, code, type, title, discipline || null, description || null, req.user.id, resp]))[0].id;
+      [+project_id, af, code, type, title, discipline || null, description || null, req.user.id, resp]))[0].id;
     await addVersion(t, id, 0, req.user.id, s, 'الإصدار الأول'); return { id, code };
   });
   await audit(req.user.id, 'document_create', r.code); res.json(r);
@@ -174,9 +181,12 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   const b = req.body; const resp = b.response === undefined ? d.response : b.response;
   if (!RESPONSES.includes(resp)) return res.status(400).json({ error: 'حالة غير صالحة' });
   const title = b.title === undefined ? d.title : String(b.title).trim(); if (!title) return res.status(400).json({ error: 'العنوان مطلوب' });
-  await q('UPDATE documents SET title=$1, discipline=$2, description=$3, response=$4, updated_at=now() WHERE id=$5',
-    [title, b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null), b.description === undefined ? d.description : (b.description || null), resp, d.id]);
-  await audit(req.user.id, 'document_edit', d.code + (resp !== d.response ? ' -> ' + (resp || 'none') : '')); res.json({ ok: true });
+  const nd = b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null);
+  let fid = d.folder_id;
+  if (nd !== d.discipline) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name FROM folders f WHERE f.id=$1', [d.folder_id]); if (!cf || !cf.parent_id || cf.name === d.discipline) fid = await autoFolder(d.project_id, d.type, nd); }
+  await q('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, updated_at=now() WHERE id=$5',
+    [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid]);
+  await audit(req.user.id, 'document_edit', d.code + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true });
 }));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
