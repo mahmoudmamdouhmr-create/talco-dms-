@@ -151,7 +151,7 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
 }));
 app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
-  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; }
+  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND (folder_id=$${a.length} OR folder_id IN (SELECT id FROM folders WHERE parent_id=$${a.length}))`; }
   res.json(await q(`SELECT COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
