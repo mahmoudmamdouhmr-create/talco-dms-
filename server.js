@@ -32,7 +32,7 @@ const verify = (pw, h) => { const [s, x] = h.split(':'); const y = crypto.scrypt
   return crypto.timingSafeEqual(Buffer.from(x, 'hex'), Buffer.from(y, 'hex')); };
 const audit = (uid, action, detail, qq = q) => qq('INSERT INTO audit(user_id,action,detail) VALUES($1,$2,$3)', [uid, action, detail || null]);
 const notify = (uid, message, docId) => q('INSERT INTO notifications(user_id,message,document_id) VALUES($1,$2,$3)', [uid, message, docId || null]);
-const TYPES = { SD: 'شوب دروينج (SD)', MS: 'ماتريال سبميتال (MS)', BA: 'اعتماد براند (BA)', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', RPT: 'تقرير', CON: 'عقد', TND: 'تندر', OTH: 'ملفات أخرى', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', PHO: 'صورة' };
+const TYPES = { SD: 'مخططات تنفيذية', MS: 'اعتماد مواد', BA: 'اعتماد براند', MIR: 'طلب فحص مواد', WIR: 'طلب فحص أعمال', SAMPLE: 'عينة', RPT: 'تقرير', CON: 'عقد', TND: 'تندر', OTH: 'ملفات أخرى', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', PHO: 'صورة' };
 const ACTIVE = ['SD', 'MS', 'BA', 'MIR', 'WIR', 'SAMPLE', 'RPT', 'CON', 'TND', 'OTH'];
 const RESPONSES = ['', 'submitted', 'A', 'B', 'C', 'D']; // '' = not submitted, A approved, B approved with comments, C revise and resubmit, D rejected
 const DISCIPLINES = ['معماري', 'إنشائي', 'كهرباء', 'ميكانيكا', 'مدني', 'عام'];
@@ -114,14 +114,15 @@ const ensureStructure = async pid => {
   };
   const oldDocs = await legacy('%المخططات%'), oldApp = await legacy('%الاعتمادات%'), oldCor = await legacy('%المراسلات%'), oldPho = await legacy('%صور الموقع%');
   const hadDocs = await byKey('docs');
+  await q("UPDATE folders SET key='D' WHERE project_id=$1 AND key IS NULL AND name=ANY($2::text[]) AND parent_id IN (SELECT id FROM folders WHERE project_id=$1 AND key IS NOT NULL AND key<>'D')", [pid, DISCIPLINES]);
   const docsTop = await top('docs', '%المخططات%', '01 المستندات', 0);
   const rpt = await top('RPT', '%التقارير%', '02 التقارير', 1), con = await top('CON', '%العقود%', '03 العقود', 2), tnd = await top('TND', '__none__', '04 التندر', 3);
   const other = await top('other', '%المراسلات%', '05 ملفات أخرى', 4);
   for (let i = 0; i < DOCT.length; i++) {
     let tf = await byKey('T:' + DOCT[i]); if (!tf) tf = { id: await mk(docsTop, TYPES[DOCT[i]], i, 'T:' + DOCT[i]) }; else await q('UPDATE folders SET name=$1, sort=$2 WHERE id=$3', [TYPES[DOCT[i]], i, tf.id]);
-    for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [tf.id, DISCIPLINES[j]]))) await mk(tf.id, DISCIPLINES[j], j, null);
+    for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [tf.id, DISCIPLINES[j]]))) await mk(tf.id, DISCIPLINES[j], j, 'D');
   }
-  for (const f of [rpt, con, tnd]) for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [f, DISCIPLINES[j]]))) await mk(f, DISCIPLINES[j], j, null);
+  for (const f of [rpt, con, tnd]) for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [f, DISCIPLINES[j]]))) await mk(f, DISCIPLINES[j], j, 'D');
   if (!hadDocs) {
     // move documents out of the legacy folders, then drop the empty legacy folders
     const legacyIds = [oldApp && oldApp.id, oldPho && oldPho.id].filter(Boolean);
@@ -156,10 +157,28 @@ app.patch('/api/projects/:id', auth, need('admin', 'doc_controller'), wrap(async
 app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id) own FROM folders f WHERE project_id=$1 ORDER BY sort, id`, [+req.params.id]))));
 app.get('/api/projects/:id/auto-folder', auth, wrap(async (req, res) => res.json({ id: await autoFolder(+req.params.id, req.query.type, req.query.discipline) })));
 app.post('/api/projects/:id/folders', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
-  const { name, parent_id } = req.body; if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
-  const r = await one('INSERT INTO folders(project_id,parent_id,name) VALUES($1,$2,$3) RETURNING id', [+req.params.id, parent_id || null, name]);
+  const name = String(req.body.name || '').trim().slice(0, 80); if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
+  const pid = +req.params.id; const par = req.body.parent_id ? +req.body.parent_id : null;
+  if (par && !(await one('SELECT id FROM folders WHERE id=$1 AND project_id=$2', [par, pid]))) return res.status(400).json({ error: 'المجلد الأب غير موجود' });
+  if (await one('SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NOT DISTINCT FROM $2 AND name=$3', [pid, par, name])) return res.status(400).json({ error: 'يوجد مجلد بنفس الاسم في هذا المكان' });
+  const mx = await one('SELECT COALESCE(MAX(sort),$3) m FROM folders WHERE project_id=$1 AND parent_id IS NOT DISTINCT FROM $2', [pid, par, par ? 0 : 99]);
+  const r = await one('INSERT INTO folders(project_id,parent_id,name,sort) VALUES($1,$2,$3,$4) RETURNING id', [pid, par, name, mx.m + 1]);
   await audit(req.user.id, 'folder_create', name); res.json({ id: r.id });
 }));
+const customFolder = async id => { const f = await one('SELECT * FROM folders WHERE id=$1', [id]); if (!f) return null; return f.key ? { sys: true } : f; };
+app.patch('/api/folders/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const f = await customFolder(+req.params.id); if (!f) return res.status(404).json({ error: 'غير موجود' }); if (f.sys) return res.status(400).json({ error: 'لا يمكن تعديل مجلدات النظام' });
+  const name = String(req.body.name || '').trim().slice(0, 80); if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
+  if (await one('SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NOT DISTINCT FROM $2 AND name=$3 AND id<>$4', [f.project_id, f.parent_id, name, f.id])) return res.status(400).json({ error: 'يوجد مجلد بنفس الاسم في هذا المكان' });
+  await q('UPDATE folders SET name=$1 WHERE id=$2', [name, f.id]); await audit(req.user.id, 'folder_rename', f.name + ' -> ' + name); res.json({ ok: true });
+}));
+app.delete('/api/folders/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const f = await customFolder(+req.params.id); if (!f) return res.status(404).json({ error: 'غير موجود' }); if (f.sys) return res.status(400).json({ error: 'لا يمكن حذف مجلدات النظام' });
+  if (await one('SELECT id FROM folders WHERE parent_id=$1 LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مجلدات فرعية. احذفها أو انقلها أولاً' });
+  if (await one('SELECT id FROM documents WHERE folder_id=$1 LIMIT 1', [f.id])) return res.status(400).json({ error: 'المجلد يحتوي على مستندات. انقلها أو احذفها أولاً' });
+  await q('DELETE FROM folders WHERE id=$1', [f.id]); await audit(req.user.id, 'folder_delete', f.name); res.json({ ok: true });
+}));
+
 
 // ---------- documents ----------
 const upload = multer({ dest: path.join(DATA, 'tmp'), limits: { fileSize: 200 * 1024 * 1024 } });
@@ -221,6 +240,7 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   const nt = b.type === undefined ? d.type : b.type; if (!TYPES[nt]) return res.status(400).json({ error: 'بيانات غير صالحة' });
   let fid = d.folder_id;
   if (nd !== d.discipline || nt !== d.type || b.move) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name, f.key FROM folders f WHERE f.id=$1', [d.folder_id]); if (b.move || !cf || cf.key || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
+  if (b.folder_id) { const tf = await one('SELECT id FROM folders WHERE id=$1 AND project_id=$2', [+b.folder_id, d.project_id]); if (!tf) return res.status(400).json({ error: 'المجلد غير موجود' }); fid = tf.id; }
   let ncode = d.code;
   await tx(async t => {
     if (nt !== d.type) ncode = await nextCode(t, d.project_id, nt);
