@@ -201,7 +201,7 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
   if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); w.push(`d.folder_id IN ${SUBTREE('$' + a.length)}`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
   if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${String(qs).replace(/[\\%_]/g, c => '\\' + c)}%`); const n = 'ar_norm($' + a.length + ')'; w.push(`(ar_norm(d.title) LIKE ${n} OR ar_norm(d.code) LIKE ${n} OR ar_norm(d.description) LIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND ar_norm(v.original_name) LIKE ${n}))`); }
-  res.json(await q(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
+  res.json(await q(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, to_char(d.approval_at,'YYYY-MM-DD') approval_at, to_char(d.rejection_at,'YYYY-MM-DD') rejection_at, (SELECT to_char(MAX(created_at),'YYYY-MM-DD') FROM versions WHERE document_id=d.id) uploaded_at, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
     FROM documents d JOIN projects p ON p.id=d.project_id LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
 }));
@@ -210,7 +210,7 @@ app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT type, COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2,3`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
-  const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || ''; const rev0 = req.body.rev === undefined || req.body.rev === '' ? 0 : +req.body.rev;
+  const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || ''; const nd0 = k => /^\d{4}-\d{2}-\d{2}$/.test(req.body[k] || '') ? req.body[k] : null; const ap0 = nd0('approval_at'), rj0 = nd0('rejection_at'); const rev0 = req.body.rev === undefined || req.body.rev === '' ? 0 : +req.body.rev;
   if (!Number.isInteger(rev0) || rev0 < 0 || rev0 > 99) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'رقم الـ Rev غير صالح (0 إلى 99)' }); }
   if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
@@ -220,15 +220,15 @@ app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wra
     const code = await nextCode(t, +project_id, type);
     const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,$10,$8,$9) RETURNING id',
       [+project_id, af, code, type, title, discipline || null, description || null, req.user.id, resp, rev0]))[0].id;
-    await addVersion(t, id, rev0, req.user.id, s, 'الإصدار الأول'); await t('UPDATE versions SET response=$1 WHERE document_id=$2', [resp, id]); return { id, code };
+    await addVersion(t, id, rev0, req.user.id, s, 'الإصدار الأول'); await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date WHERE document_id=$2', [resp, id, ap0, rj0]); await t('UPDATE documents SET approval_at=$1::date, rejection_at=$2::date WHERE id=$3', [ap0, rj0, id]); return { id, code };
   });
   await audit(req.user.id, 'document_create', r.code + ' rev ' + rev0); res.json(r);
 }));
 app.get('/api/documents/:id', auth, wrap(async (req, res) => {
-  const d = await one(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, p.code project_code, f.name folder_name, u.full_name creator FROM documents d JOIN projects p ON p.id=d.project_id
+  const d = await one(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, to_char(d.approval_at,'YYYY-MM-DD') approval_at, to_char(d.rejection_at,'YYYY-MM-DD') rejection_at, (SELECT to_char(MAX(created_at),'YYYY-MM-DD') FROM versions WHERE document_id=d.id) uploaded_at, p.code project_code, f.name folder_name, u.full_name creator FROM documents d JOIN projects p ON p.id=d.project_id
     LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by WHERE d.id=$1`, [+req.params.id]);
   if (!d) return res.status(404).json({ error: 'غير موجود' });
-  d.versions = (await q('SELECT v.id,v.rev,v.original_name,v.size,v.note,v.created_at,v.backend,v.response,v.ref,to_char(v.submitted_at,\'YYYY-MM-DD\') submitted_at,to_char(v.responded_at,\'YYYY-MM-DD\') responded_at,u.full_name uploader FROM versions v JOIN users u ON u.id=v.uploaded_by WHERE document_id=$1 ORDER BY rev DESC', [d.id])).map(v => ({ ...v, size: +v.size }));
+  d.versions = (await q('SELECT v.id,v.rev,v.original_name,v.size,v.note,v.created_at,v.backend,v.response,v.ref,to_char(v.submitted_at,\'YYYY-MM-DD\') submitted_at,to_char(v.responded_at,\'YYYY-MM-DD\') responded_at,to_char(v.approval_at,\'YYYY-MM-DD\') approval_at,to_char(v.rejection_at,\'YYYY-MM-DD\') rejection_at,u.full_name uploader FROM versions v JOIN users u ON u.id=v.uploaded_by WHERE document_id=$1 ORDER BY rev DESC', [d.id])).map(v => ({ ...v, size: +v.size }));
   d.reviews = await q('SELECT r.*,u.full_name reviewer FROM reviews r JOIN users u ON u.id=r.reviewer_id WHERE document_id=$1 ORDER BY r.id DESC', [d.id]);
   res.json(d);
 }));
@@ -241,15 +241,16 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   const nt = b.type === undefined ? d.type : b.type; if (!TYPES[nt]) return res.status(400).json({ error: 'بيانات غير صالحة' });
   let nrev = d.current_rev; if (b.rev !== undefined && b.rev !== '') { nrev = +b.rev; if (!Number.isInteger(nrev) || nrev < 0 || nrev > 99) return res.status(400).json({ error: 'رقم الـ Rev غير صالح (0 إلى 99)' }); }
   const dv = k => b[k] === undefined ? undefined : (b[k] === '' || b[k] === null ? null : String(b[k])); const sub = dv('submitted_at'), due = dv('due_at');
-  for (const x of [sub, due]) if (x && !/^\d{4}-\d{2}-\d{2}$/.test(x)) return res.status(400).json({ error: 'تاريخ غير صالح' });
+  const ap = dv('approval_at'), rj = dv('rejection_at'); for (const x of [sub, due, ap, rj]) if (x && !/^\d{4}-\d{2}-\d{2}$/.test(x)) return res.status(400).json({ error: 'تاريخ غير صالح' });
   let fid = d.folder_id;
   if (nd !== d.discipline || nt !== d.type || b.move) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name, f.key FROM folders f WHERE f.id=$1', [d.folder_id]); if (b.move || !cf || cf.key || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
   if (b.folder_id) { const tf = await one('SELECT id FROM folders WHERE id=$1 AND project_id=$2', [+b.folder_id, d.project_id]); if (!tf) return res.status(400).json({ error: 'المجلد غير موجود' }); fid = tf.id; }
   let ncode = d.code;
   await tx(async t => {
     if (nt !== d.type) ncode = await nextCode(t, d.project_id, nt);
-    await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, current_rev=$9, submitted_at=COALESCE($10::date, CASE WHEN $11 THEN NULL ELSE submitted_at END), due_at=COALESCE($12::date, CASE WHEN $13 THEN NULL ELSE due_at END), updated_at=now() WHERE id=$5',
-      [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode, nrev, sub || null, sub === null, due || null, due === null]);
+    await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, current_rev=$9, submitted_at=COALESCE($10::date, CASE WHEN $11 THEN NULL ELSE submitted_at END), due_at=COALESCE($12::date, CASE WHEN $13 THEN NULL ELSE due_at END), approval_at=COALESCE($14::date, CASE WHEN $15 THEN NULL ELSE approval_at END), rejection_at=COALESCE($16::date, CASE WHEN $17 THEN NULL ELSE rejection_at END), updated_at=now() WHERE id=$5',
+      [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode, nrev, sub || null, sub === null, due || null, due === null, ap || null, ap === null, rj || null, rj === null]);
+    if (ap !== undefined || rj !== undefined) await t('UPDATE versions SET approval_at=(SELECT approval_at FROM documents WHERE id=$1), rejection_at=(SELECT rejection_at FROM documents WHERE id=$1) WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$1)', [d.id]);
     if (resp !== d.response) await t('UPDATE versions SET response=$1 WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$2)', [resp, d.id]);
     if (nrev !== d.current_rev) await t('UPDATE versions SET rev=$1 WHERE id=(SELECT id FROM versions WHERE document_id=$2 ORDER BY id DESC LIMIT 1)', [nrev, d.id]);
   });
@@ -267,20 +268,20 @@ app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single
   if (!d || !req.file) return res.status(400).json({ error: 'طلب غير صالح' });
   if (d.status === 'under_review') { fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'المستند قيد المراجعة' }); }
   const rev = d.current_rev + 1; const s = await stash(req.file);
-  await tx(async t => { await t('UPDATE versions SET response=$1 WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$2)', [d.response, d.id]); await addVersion(t, d.id, rev, req.user.id, s, req.body.note); await t("UPDATE documents SET current_rev=$1, status='draft', response='', submitted_at=NULL, due_at=NULL, updated_at=now() WHERE id=$2", [rev, d.id]); });
+  await tx(async t => { await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$2)', [d.response, d.id, d.approval_at, d.rejection_at]); await addVersion(t, d.id, rev, req.user.id, s, req.body.note); await t("UPDATE documents SET current_rev=$1, status='draft', response='', submitted_at=NULL, due_at=NULL, approval_at=NULL, rejection_at=NULL, updated_at=now() WHERE id=$2", [rev, d.id]); });
   await audit(req.user.id, 'version_add', `${d.code} rev ${rev}`); res.json({ rev });
 }));
 app.patch('/api/versions/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res) => {
   const v = await one('SELECT v.*, d.code, d.response doc_resp FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]); if (!v) return res.status(404).json({ error: 'غير موجود' });
   const b = req.body; const resp = b.response === undefined ? v.response : b.response; if (!RESPONSES.includes(resp)) return res.status(400).json({ error: 'حالة غير صالحة' });
   const dt = k => { const x = b[k]; if (x === undefined) return v[k] ? 'keep' : null; return x ? String(x) : null; };
-  const sa = b.submitted_at === undefined ? 'keep' : (b.submitted_at || null), ra = b.responded_at === undefined ? 'keep' : (b.responded_at || null);
+  const sa = b.approval_at === undefined ? 'keep' : (b.approval_at || null), ra = b.rejection_at === undefined ? 'keep' : (b.rejection_at || null);
   for (const x of [sa, ra]) if (x && x !== 'keep' && !/^\d{4}-\d{2}-\d{2}$/.test(x)) return res.status(400).json({ error: 'تاريخ غير صالح' });
   const ref = b.ref === undefined ? v.ref : (String(b.ref).trim().slice(0, 120) || null);
   await tx(async t => {
-    await t("UPDATE versions SET response=$1, ref=$2, submitted_at=CASE WHEN $3='keep' THEN submitted_at ELSE $3::date END, responded_at=CASE WHEN $4='keep' THEN responded_at ELSE $4::date END WHERE id=$5", [resp, ref, sa === null ? null : sa, ra === null ? null : ra, v.id]);
+    await t("UPDATE versions SET response=$1, ref=$2, approval_at=CASE WHEN $3='keep' THEN approval_at ELSE $3::date END, rejection_at=CASE WHEN $4='keep' THEN rejection_at ELSE $4::date END WHERE id=$5", [resp, ref, sa === null ? null : sa, ra === null ? null : ra, v.id]);
     const last = await t('SELECT MAX(id) m FROM versions WHERE document_id=$1', [v.document_id]);
-    if ((last[0] || {}).m === v.id) await t('UPDATE documents SET response=$1, updated_at=now() WHERE id=$2', [resp, v.document_id]);
+    if ((last[0] || {}).m === v.id) await t('UPDATE documents SET response=$1, approval_at=(SELECT approval_at FROM versions WHERE id=$3), rejection_at=(SELECT rejection_at FROM versions WHERE id=$3), updated_at=now() WHERE id=$2', [resp, v.document_id, v.id]);
   });
   await audit(req.user.id, 'document_edit', v.code + ' rev ' + v.rev + ' -> ' + (resp || 'none')); res.json({ ok: true });
 }));
