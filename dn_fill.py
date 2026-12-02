@@ -41,14 +41,18 @@ def lines(txt, w): return sum(max(1, math.ceil(len(l) / w)) for l in str(txt or 
 for i in range(n):
     r = FIRST + i; it = items[i] if i < len(items) else None
     for c in cols: ws[f'{c}{r}'].value = None
-    if not it: ws.row_dimensions[r].height = 22.2; continue
+    if not it: ws.row_dimensions[r].height = 24; continue
     ws[f'A{r}'] = i + 1; ws[f'C{r}'] = it.get('desc') or ''; ws[f'D{r}'] = it.get('unit') or ''
     if it.get('ordered') is not None: ws[f'E{r}'] = float(it['ordered'])
     if it.get('received') is not None: ws[f'F{r}'] = float(it['received'])
     ws[f'G{r}'] = it.get('reason') or None
     a = copy.copy(ws[f'G{r}'].alignment); a.wrap_text = True; a.vertical = 'center'; a.horizontal = 'center'; ws[f'G{r}'].alignment = a
-    nl = max(lines(it.get('desc'), 40), lines(it.get('reason'), 22))
-    ws.row_dimensions[r].height = max(22.2, 15.5 * nl + 6)
+    nl = max(lines(it.get('desc'), 34), lines(it.get('reason'), 20))
+    ws.row_dimensions[r].height = max(26, 17 * nl + 9)
+    for _c in cols:
+        _a = copy.copy(ws[f'{_c}{r}'].alignment); _a.vertical = 'center'
+        if _c == 'C': _a.wrap_text = True; _a.indent = 1
+        ws[f'{_c}{r}'].alignment = _a
 refs = [it.get('ref') or '' for it in items]
 if refs and refs[0] and all(not x for x in refs[1:]):
     ws[f'B{FIRST}'] = refs[0]
@@ -77,6 +81,16 @@ for i, l in enumerate(nl[:3]):
 if len(nl) > 3: ws[f'A{T(32)}'] = ' / '.join(nl[2:])
 for m in merges: ws.merge_cells(shifted(m))
 
+# border alignment: BOQ ref column boxed on its merged span, header centered
+from openpyxl.styles import Border as _Bd, Side as _Sd, Alignment as _Al3
+_t = _Sd(style='thin')
+if any(m.min_col == 2 and m.min_row == FIRST and m.max_col == 2 for m in ws.merged_cells.ranges):
+    for r in range(FIRST, last + 1):
+        ws[f'B{r}'].border = _Bd(left=_t, right=_t, top=_t if r == FIRST else None, bottom=_t if r == last else None)
+for _c in 'ACDEFG':
+    _b = copy.copy(ws[f'{_c}{last}'].border); ws[f'{_c}{last}'].border = _Bd(left=_b.left, right=_b.right, top=_b.top, bottom=_t)
+ws['B6'].alignment = _Al3(horizontal='center', vertical='center', wrap_text=True)
+ws.row_dimensions[6].height = max(ws.row_dimensions[6].height or 0, 38)
 # Arabic typography + fit (same as pr_fill.py)
 import re
 AR = re.compile(r'[\u0600-\u06FF]')
