@@ -208,7 +208,7 @@ function vDocs(){const v=$('#view');if(!S.project){v.innerHTML=noProj();return w
  <select id="st"><option value="">كل الحالات</option>${Object.entries(RS).map(([k,t])=>`<option value="${k||'none'}" ${S.status==(k||'none')?'selected':''}>${t}</option>`).join('')}</select>
  ${can('admin','doc_controller','engineer')?`<button class="btn p" id="up">${ic('up')} رفع مستند</button>`:''}</div>
 ${summaryCard()}
- <div class="tc"><a data-t="" class="${!S.type?'on':''}">الكل</a>${['SD','MS','BA','IR','MIR','WIR','SAMPLE'].map(k=>`<a data-t="${k}" class="${S.type==k?'on':''}">${me.types[k]}</a>`).join('')}</div>
+ <div class="tc"><a data-t="" class="${!S.type?'on':''}">الكل</a>${['SD','MS','BA','MIR','WIR','SAMPLE'].map(k=>`<a data-t="${k}" class="${S.type==k?'on':''}">${me.types[k]}</a>`).join('')}</div>
  ${docs.length?`<div style="overflow:auto"><table><tr><th>المستند</th><th class="hide-m">النوع والتخصص</th><th class="hide-m">الإصدار</th><th>الحالة</th><th class="hide-m">آخر تحديث</th></tr>${docs.map(row).join('')}</table></div>`:`<div class="empty">${ic('search')}<b>لا توجد نتائج</b>جرّب تغيير البحث أو الفلاتر</div>`}</section></div>`;
  document.querySelectorAll('[data-f]').forEach(e=>e.onclick=()=>{S.folder=e.dataset.f;S.disc='';load(true)});document.querySelectorAll('[data-x]').forEach(e=>e.onclick=ev=>{ev.stopPropagation();const id=+e.dataset.x;if(folders.some(s=>s.parent_id===id&&s.id==S.folder))return;OPEN.has(id)?OPEN.delete(id):OPEN.add(id);vDocs()});wireRows();document.querySelectorAll('[data-sd]').forEach(e=>e.onclick=()=>{S.type=e.dataset.sd;load(true)});
  let t;$('#q').oninput=e=>{clearTimeout(t);t=setTimeout(()=>{S.q=e.target.value;load(true).then(()=>{const q=$('#q');q.focus();q.setSelectionRange(99,99)})},350)};
