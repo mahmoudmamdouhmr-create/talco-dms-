@@ -280,7 +280,8 @@ app.get('/api/trash', auth, need('admin', 'doc_controller'), wrap(async (req, re
     (SELECT COUNT(*)::int FROM versions v WHERE v.document_id=d.id) files FROM documents d LEFT JOIN users u ON u.id=d.deleted_by WHERE d.project_id=$1 AND d.deleted_at IS NOT NULL ORDER BY d.deleted_at DESC`, [pid]);
   const folders = await q(`SELECT f.id, f.name, f.deleted_at, u.full_name deleted_by_name FROM folders f LEFT JOIN users u ON u.id=f.deleted_by WHERE f.project_id=$1 AND f.deleted_at IS NOT NULL ORDER BY f.deleted_at DESC`, [pid]);
   const prs = await q(`SELECT p.id, p.number, p.category, to_char(p.pr_date,'YYYY-MM-DD') pr_date, p.deleted_at, u.full_name deleted_by_name FROM purchase_requests p LEFT JOIN users u ON u.id=p.deleted_by WHERE p.project_id=$1 AND p.deleted_at IS NOT NULL ORDER BY p.deleted_at DESC`, [pid]);
-  res.json({ documents, folders, prs });
+  const dns = await q(`SELECT d.id, d.serial, d.pr_number, to_char(d.dn_date,'YYYY-MM-DD') dn_date, d.deleted_at, u.full_name deleted_by_name FROM delivery_notes d LEFT JOIN users u ON u.id=d.deleted_by WHERE d.project_id=$1 AND d.deleted_at IS NOT NULL ORDER BY d.deleted_at DESC`, [pid]);
+  res.json({ documents, folders, prs, dns });
 }));
 app.post('/api/folders/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const f = await one('SELECT * FROM folders WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!f) return res.status(404).json({ error: 'غير موجود' });
@@ -394,7 +395,7 @@ const prOut = (r, u) => { const items = typeof r.items === 'string' ? JSON.parse
   if (u) { o.can_edit = prCanEdit(r, u); o.can_attach = PR_ROLES.includes(u.role) && (!r.att_name || o.can_edit); } return o; };
 const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const snapOf = c => JSON.stringify({ number: c.number, category: c.category, discipline: c.discipline || DCODE[String(c.number).split('-')[1]] || '', pr_date: typeof c.pr_date === 'string' ? c.pr_date.slice(0, 10) : new Date(c.pr_date).toISOString().slice(0, 10), requester_name: c.requester_name || '', requester_title: c.requester_title || '', supplier: c.supplier || '', manager: c.manager || '', notes: c.notes || '', status: c.status, project_name: c.project_name || '', items: cleanItems(typeof c.items === 'string' ? JSON.parse(c.items) : c.items) });
-const supaUsedAll = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(size),0) FROM pr_versions WHERE backend='supabase' AND deleted_at IS NULL) b")).b;
+const supaUsedAll = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(size),0) FROM pr_versions WHERE backend='supabase' AND deleted_at IS NULL) + (SELECT COALESCE(SUM(size),0) FROM dn_versions WHERE backend='supabase' AND deleted_at IS NULL) b")).b;
 // freeze the current state of a non-draft PR as a new version (hash-chained); the PDF snapshot is rendered from the frozen data
 async function prSnapshot(prId, user, why) {
   const c = await one(`${PRSEL} WHERE p.id=$1`, [prId]); const data = snapOf(c); const last = await one('SELECT version,hash FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [prId]);
@@ -451,7 +452,7 @@ app.post('/api/pr-pdf', auth, wrap(async (req, res) => {
   let pdf; try { pdf = await renderPrPdf(cleanPrData(req.body || {})); } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
   res.set('Content-Type', 'application/pdf'); res.send(pdf);
 }));
-app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); const o = prOut(r, req.user); const lv = await one('SELECT version,data_text FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [r.id]); o.integrity = !lv ? (r.status === 'draft' ? 'draft' : 'none') : (!lv.data_text ? 'unknown' : ((a, b) => { a = JSON.parse(a); b = JSON.parse(b); delete a.project_name; delete b.project_name; return JSON.stringify(a) === JSON.stringify(b); })(lv.data_text, snapOf(r)) ? 'ok' : 'mismatch'); res.json(o); }));
+app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); const o = prOut(r, req.user); o.received = await prReceived(r.id); o.delivery_notes = await prDns(r.id); const lv = await one('SELECT version,data_text FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [r.id]); o.integrity = !lv ? (r.status === 'draft' ? 'draft' : 'none') : (!lv.data_text ? 'unknown' : ((a, b) => { a = JSON.parse(a); b = JSON.parse(b); delete a.project_name; delete b.project_name; return JSON.stringify(a) === JSON.stringify(b); })(lv.data_text, snapOf(r)) ? 'ok' : 'mismatch'); res.json(o); }));
 const prFields = (b, req) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(b.pr_date || '') ? b.pr_date : new Date().toISOString().slice(0, 10);
   return { number: String(b.number || '').trim().slice(0, 60), category: String(b.category || '').trim().slice(0, 120), pr_date: date, requester_name: String(b.requester_name || req.user.full_name).trim().slice(0, 120), requester_title: String(b.requester_title || '').trim().slice(0, 120), supplier: String(b.supplier || '').trim().slice(0, 300), manager: String(b.manager || '').trim().slice(0, 120), notes: String(b.notes || '').trim().slice(0, 2000), discipline: String(b.discipline || '').trim().slice(0, 60), status: PR_STATUS.includes(b.status) ? b.status : 'draft', items: JSON.stringify(cleanItems(b.items)) };
@@ -569,6 +570,113 @@ app.delete('/api/purchase-requests/:id/purge', auth, need('admin', 'doc_controll
   for (const v of await q('SELECT backend,storage_key FROM pr_versions WHERE pr_id=$1 AND storage_key IS NOT NULL', [c.id])) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); } catch (e) { console.error(e.message); } } if (c.att_key) { try { await storage.remove({ backend: c.att_backend, storage_key: c.att_key }); } catch (e) { console.error(e.message); } }
   await q('DELETE FROM pr_versions WHERE pr_id=$1', [c.id]); await q('DELETE FROM purchase_requests WHERE id=$1', [c.id]); await audit(req.user.id, 'pr_purge', c.number); res.json({ ok: true });
 }));
+// ---------- Delivery notes (اذن استلام / استلام مواد) ----------
+const DNSEL = `SELECT d.id, d.project_id, d.pr_id, d.pr_number, d.serial, d.material_type, to_char(d.dn_date,'YYYY-MM-DD') dn_date, d.receiver_name, d.receiver_title, d.manager, d.notes, d.status, d.items, d.created_by, d.version, d.created_at, d.updated_at, pr.name project_name, pr.code project_code FROM delivery_notes d JOIN projects pr ON pr.id=d.project_id`;
+const dnCanEdit = (r, u) => PR_ROLES.includes(u.role) && (u.role === 'admin' || r.created_by === u.id);
+const dnOut = (r, u) => { const items = typeof r.items === 'string' ? JSON.parse(r.items) : r.items; const o = { ...r, items }; if (u) o.can_edit = dnCanEdit(r, u); return o; };
+const cleanDnItems = items => (Array.isArray(items) ? items : []).map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 1000), unit: String(i.unit || '').slice(0, 40), ordered: num(i.ordered), received: num(i.received), reason: String(i.reason || '').slice(0, 1000) })).filter(i => i.desc.trim() || i.ref.trim() || i.received != null || i.ordered != null).slice(0, 200);
+const dnSnapOf = c => JSON.stringify({ serial: c.serial, pr_number: c.pr_number, material_type: c.material_type || '', dn_date: typeof c.dn_date === 'string' ? c.dn_date.slice(0, 10) : new Date(c.dn_date).toISOString().slice(0, 10), receiver_name: c.receiver_name || '', receiver_title: c.receiver_title || '', manager: c.manager || '', notes: c.notes || '', status: c.status, project_name: c.project_name || '', items: cleanDnItems(typeof c.items === 'string' ? JSON.parse(c.items) : c.items) });
+async function dnSnapshot(dnId, user, why) {
+  const c = await one(`${DNSEL} WHERE d.id=$1`, [dnId]); const data = dnSnapOf(c); const last = await one('SELECT version,hash FROM dn_versions WHERE dn_id=$1 ORDER BY version DESC LIMIT 1', [dnId]);
+  const ver = (last ? last.version : 0) + 1, prev = last ? last.hash : '';
+  const v = await one('INSERT INTO dn_versions(dn_id,version,data_text,hash,prev_hash,created_by,created_by_name) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id', [dnId, ver, data, sha(prev + data), prev, user ? user.id : null, user ? user.full_name : null]);
+  await q('UPDATE delivery_notes SET version=$2 WHERE id=$1', [dnId, ver]); await audit(user ? user.id : null, 'dn_version', `${c.serial} → إصدار ${ver}${why ? ' (' + why + ')' : ''}`);
+  return { id: v.id, version: ver };
+}
+const cleanDnData = b => { const items = Array.isArray(b.items) ? b.items.slice(0, 200) : []; const nm = v => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
+  return { pr_number: String(b.pr_number || '').slice(0, 60), dn_date: String(b.dn_date || '').slice(0, 10), project_name: String(b.project_name || '').slice(0, 300), material_type: String(b.material_type || '').slice(0, 300), receiver_name: String(b.receiver_name || '').slice(0, 120), receiver_title: String(b.receiver_title || '').slice(0, 120), manager: String(b.manager || '').slice(0, 120), notes: String(b.notes || '').slice(0, 2000), items: items.map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 1000), unit: String(i.unit || '').slice(0, 40), ordered: nm(i.ordered), received: nm(i.received), reason: String(i.reason || '').slice(0, 1000) })) }; };
+const renderDnPdf = data => { const run = async () => {
+    const dir = fs.mkdtempSync(path.join(osx.tmpdir(), 'dn-')); const jf = path.join(dir, 'd.json'); fs.writeFileSync(jf, JSON.stringify(data));
+    const conv = prof => new Promise((ok, no) => execFile('python3', [path.join(__dirname, 'dn_fill.py'), jf, dir], { timeout: 100000, env: { ...process.env, LO_PROFILE: prof } }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok()));
+    try { try { await conv(LO_PROFILE); } catch (e1) { console.error('dn-pdf first attempt failed, retrying with fresh profile:', e1.message); await conv(fs.mkdtempSync(path.join(osx.tmpdir(), 'lo-fresh-'))); } return fs.readFileSync(path.join(dir, 'dn.pdf')); }
+    finally { fs.rm(dir, { recursive: true, force: true }, () => {}); } };
+  const job = prPdfBusy.then(run, run); prPdfBusy = job.catch(() => {}); return job; };
+async function dnVersionPdf(vid) {
+  const v = await one('SELECT * FROM dn_versions WHERE id=$1', [vid]); if (!v || v.deleted_at || !v.data_text) throw new Error('الإصدار غير متاح');
+  if (v.storage_key) return v;
+  const pdf = await renderDnPdf(cleanDnData(JSON.parse(v.data_text))); const f = path.join(DATA, 'tmp', 'v' + crypto.randomBytes(6).toString('hex') + '.pdf'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, pdf);
+  const r = await storage.put({ path: f, name: 'dn.pdf', size: pdf.length, mime: 'application/pdf' }, await supaUsedAll());
+  await q('UPDATE dn_versions SET backend=$2, storage_key=$3, size=$4, pdf_hash=$5 WHERE id=$1 AND storage_key IS NULL', [vid, r.backend, r.key, pdf.length, sha(pdf.toString('latin1'))]);
+  return one('SELECT * FROM dn_versions WHERE id=$1', [vid]);
+}
+const bgDnPdf = vid => setTimeout(() => dnVersionPdf(vid).catch(e => console.error('dn version pdf failed', e.message)), 50);
+const prReceived = async prId => { const acc = []; for (const d of await q(`SELECT items FROM delivery_notes WHERE pr_id=$1 AND deleted_at IS NULL AND status<>'draft'`, [prId])) { const its = typeof d.items === 'string' ? JSON.parse(d.items) : d.items; its.forEach((it, i) => { if (it.received != null) acc[i] = (acc[i] || 0) + it.received; }); } return acc; };
+const prDns = async prId => q(`SELECT id, serial, to_char(dn_date,'YYYY-MM-DD') dn_date, status FROM delivery_notes WHERE pr_id=$1 AND deleted_at IS NULL ORDER BY id DESC`, [prId]);
+app.get('/api/projects/:id/pr-lookup', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const r = await one(`${PRSEL} WHERE p.project_id=$1 AND p.number=$2 AND p.deleted_at IS NULL`, [+req.params.id, String(req.query.number || '').trim()]);
+  if (!r) return res.status(404).json({ error: 'لم يتم العثور على طلب شراء بهذا الرقم في هذا المشروع' });
+  res.json({ ...prOut(r, req.user), received: await prReceived(r.id), delivery_notes: await prDns(r.id) });
+}));
+app.get('/api/delivery-notes', auth, wrap(async (req, res) => {
+  const w = ['d.deleted_at IS NULL'], a = []; if (req.query.project) { a.push(+req.query.project); w.push('d.project_id=$' + a.length); }
+  res.json((await q(`${DNSEL} WHERE ${w.join(' AND ')} ORDER BY d.dn_date DESC, d.id DESC LIMIT 500`, a)).map(r => dnOut(r, req.user)));
+}));
+const dnFields = (b, req) => { const date = /^\d{4}-\d{2}-\d{2}$/.test(b.dn_date || '') ? b.dn_date : new Date().toISOString().slice(0, 10);
+  return { material_type: String(b.material_type || '').trim().slice(0, 300), dn_date: date, receiver_name: String(b.receiver_name || req.user.full_name).trim().slice(0, 120), receiver_title: String(b.receiver_title || '').trim().slice(0, 120), manager: String(b.manager || '').trim().slice(0, 120), notes: String(b.notes || '').trim().slice(0, 2000), status: PR_STATUS.includes(b.status) ? b.status : 'draft', items: JSON.stringify(cleanDnItems(b.items)) }; };
+app.post('/api/delivery-notes', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const pid = +req.body.project_id; const pr0 = await one(`${PRSEL} WHERE p.project_id=$1 AND p.number=$2 AND p.deleted_at IS NULL`, [pid, String(req.body.pr_number || '').trim()]);
+  if (!pr0) return res.status(400).json({ error: 'لم يتم العثور على طلب شراء بهذا الرقم في هذا المشروع' });
+  const f = dnFields(req.body, req); if (f.items === '[]') return res.status(400).json({ error: 'أضف بنداً واحداً على الأقل' });
+  const code = (await one('SELECT code FROM projects WHERE id=$1', [pid])).code;
+  const rows = await q(`SELECT serial FROM delivery_notes WHERE project_id=$1 AND serial LIKE $2`, [pid, code + '-DN-%']); let mx = 0;
+  for (const r of rows) { const m = String(r.serial).slice(code.length + 4).match(/^(\d+)$/); if (m) mx = Math.max(mx, +m[1]); }
+  const serial = `${code}-DN-${String(mx + 1).padStart(3, '0')}`;
+  const r = await one(`INSERT INTO delivery_notes(project_id,pr_id,pr_number,serial,material_type,dn_date,receiver_name,receiver_title,manager,notes,status,items,created_by) VALUES($1,$2,$3,$4,$5,$6::date,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING id`, [pid, pr0.id, pr0.number, serial, f.material_type, f.dn_date, f.receiver_name, f.receiver_title, f.manager, f.notes, f.status, f.items, req.user.id]);
+  await audit(req.user.id, 'dn_create', `${serial} (${pr0.number})`); if (f.status !== 'draft') { const sv = await dnSnapshot(r.id, req.user, 'إنشاء'); bgDnPdf(sv.id); } res.json({ id: r.id, serial });
+}));
+app.get('/api/delivery-notes/:id', auth, wrap(async (req, res) => { const r = await one(`${DNSEL} WHERE d.id=$1 AND d.deleted_at IS NULL`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' });
+  const o = dnOut(r, req.user); const lv = await one('SELECT version,data_text FROM dn_versions WHERE dn_id=$1 ORDER BY version DESC LIMIT 1', [r.id]);
+  o.integrity = !lv ? (r.status === 'draft' ? 'draft' : 'none') : (!lv.data_text ? 'unknown' : ((a, b) => { a = JSON.parse(a); b = JSON.parse(b); delete a.project_name; delete b.project_name; return JSON.stringify(a) === JSON.stringify(b); })(lv.data_text, dnSnapOf(r)) ? 'ok' : 'mismatch'); res.json(o); }));
+app.patch('/api/delivery-notes/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const cur = await one('SELECT * FROM delivery_notes WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!cur) return res.status(404).json({ error: 'غير موجود' });
+  if (!dnCanEdit(cur, req.user)) return res.status(403).json({ error: cur.status === 'draft' ? 'المسودة يعدلها منشئها فقط' : 'الإذن مقفل للتعديل: المدير أو منشئه فقط' });
+  const f = dnFields({ ...req.body, receiver_name: req.body.receiver_name || cur.receiver_name }, req);
+  await q(`UPDATE delivery_notes SET material_type=$2,dn_date=$3::date,receiver_name=$4,receiver_title=$5,manager=$6,notes=$7,status=$8,items=$9::jsonb,updated_at=now() WHERE id=$1`, [cur.id, f.material_type, f.dn_date, f.receiver_name, f.receiver_title, f.manager, f.notes, f.status, f.items]);
+  await audit(req.user.id, f.status !== cur.status ? 'dn_status' : 'dn_edit', cur.serial + (f.status !== cur.status ? ' → ' + f.status : '')); let ver = cur.version; if (f.status !== 'draft') { const sv = await dnSnapshot(cur.id, req.user, f.status !== cur.status ? 'تغيير الحالة' : 'تعديل'); ver = sv.version; bgDnPdf(sv.id); } res.json({ ok: true, version: ver });
+}));
+app.delete('/api/delivery-notes/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM delivery_notes WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  if (!dnCanEdit(c, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية حذف هذا الإذن' });
+  await q('UPDATE delivery_notes SET deleted_at=now(), deleted_by=$2 WHERE id=$1', [c.id, req.user.id]); await audit(req.user.id, 'dn_trash', c.serial); res.json({ ok: true });
+}));
+app.post('/api/delivery-notes/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM delivery_notes WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  await q('UPDATE delivery_notes SET deleted_at=NULL, deleted_by=NULL WHERE id=$1', [c.id]); await audit(req.user.id, 'dn_restore', c.serial); res.json({ ok: true });
+}));
+app.delete('/api/delivery-notes/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM delivery_notes WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  for (const v of await q('SELECT backend,storage_key FROM dn_versions WHERE dn_id=$1 AND storage_key IS NOT NULL', [c.id])) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); } catch (e) { console.error(e.message); } }
+  await q('DELETE FROM dn_versions WHERE dn_id=$1', [c.id]); await q('DELETE FROM delivery_notes WHERE id=$1', [c.id]); await audit(req.user.id, 'dn_purge', c.serial); res.json({ ok: true });
+}));
+app.get('/api/delivery-notes/:id/versions', auth, wrap(async (req, res) => {
+  const rows = await q('SELECT id,version,hash,prev_hash,created_by_name,created_at,deleted_at,(storage_key IS NOT NULL) has_pdf,data_text FROM dn_versions WHERE dn_id=$1 ORDER BY version DESC', [+req.params.id]);
+  const asc = rows.slice().reverse(); const bad = new Set(); let prev = '';
+  for (const v of asc) { if (v.prev_hash !== prev) bad.add(v.id); if (v.data_text && sha(v.prev_hash + v.data_text) !== v.hash) bad.add(v.id); prev = v.hash; }
+  res.json(rows.map(v => { let st = null; if (v.data_text) { try { st = JSON.parse(v.data_text).status; } catch {} } return { id: v.id, version: v.version, hash: v.hash.slice(0, 10), created_by_name: v.created_by_name, created_at: v.created_at, deleted: !!v.deleted_at, has_pdf: v.has_pdf, status: st, ok: !bad.has(v.id) }; }));
+}));
+app.get('/api/dn-versions/:id/pdf', auth, wrap(async (req, res) => {
+  const v0 = await one('SELECT v.*,d.serial FROM dn_versions v JOIN delivery_notes d ON d.id=v.dn_id WHERE v.id=$1', [+req.params.id]); if (!v0 || v0.deleted_at) return res.status(404).json({ error: 'غير موجود' });
+  const v = await dnVersionPdf(v0.id); const stream = await storage.get(v);
+  res.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(`${v0.serial}-v${v0.version}.pdf`)); res.setHeader('Content-Type', 'application/pdf'); stream.pipe(res);
+}));
+app.delete('/api/dn-versions/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.serial,d.status,d.created_by,d.version cur FROM dn_versions v JOIN delivery_notes d ON d.id=v.dn_id WHERE v.id=$1 AND v.deleted_at IS NULL', [+req.params.id]); if (!v) return res.status(404).json({ error: 'غير موجود' });
+  if (!dnCanEdit(v, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية' }); if (v.version === v.cur) return res.status(400).json({ error: 'لا يمكن حذف الإصدار الحالي' });
+  if (v.storage_key) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); } catch (e) { console.error(e.message); } }
+  await q('UPDATE dn_versions SET deleted_at=now(), data_text=NULL, storage_key=NULL, backend=NULL WHERE id=$1', [v.id]); await audit(req.user.id, 'dn_version_delete', `${v.serial} إصدار ${v.version}`); res.json({ ok: true });
+}));
+app.post('/api/dn-versions/:id/restore', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.serial sn,d.status ds,d.created_by FROM dn_versions v JOIN delivery_notes d ON d.id=v.dn_id WHERE v.id=$1 AND v.deleted_at IS NULL AND d.deleted_at IS NULL', [+req.params.id]); if (!v || !v.data_text) return res.status(404).json({ error: 'غير موجود' });
+  if (!dnCanEdit({ status: v.ds, created_by: v.created_by }, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية' });
+  const d = JSON.parse(v.data_text);
+  await q('UPDATE delivery_notes SET material_type=$2,dn_date=$3::date,receiver_name=$4,receiver_title=$5,manager=$6,notes=$7,status=$8,items=$9::jsonb,updated_at=now() WHERE id=$1', [v.dn_id, d.material_type, d.dn_date, d.receiver_name, d.receiver_title, d.manager, d.notes, d.status, JSON.stringify(d.items)]);
+  await audit(req.user.id, 'dn_version_restore', `${v.sn} ← إصدار ${v.version}`); let ver = null; if (d.status !== 'draft') { const sv = await dnSnapshot(v.dn_id, req.user, 'استرجاع إصدار ' + v.version); ver = sv.version; bgDnPdf(sv.id); } res.json({ ok: true, version: ver });
+}));
+app.post('/api/dn-pdf', auth, wrap(async (req, res) => {
+  let pdf; try { pdf = await renderDnPdf(cleanDnData(req.body || {})); } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
+  res.set('Content-Type', 'application/pdf'); res.send(pdf);
+}));
+
 const nightly = async () => { try { if (await storage.backupToDrive(`talco-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await require('./backup').exportAll()))) console.log('backup uploaded'); } catch (e) { console.error('backup failed', e.message); } };
 if (require.main === module && process.env.NODE_ENV === 'production') { setTimeout(nightly, 60000); setInterval(nightly, 24 * 3600 * 1000); }
 
