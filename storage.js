@@ -3,7 +3,7 @@
 // Several Drive accounts can be listed; uploads go to the first with enough free space.
 const fs = require('fs'), path = require('path'), crypto = require('crypto'), { Readable } = require('stream');
 const { DATA, q } = require('./db');
-const SUPA = process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY, BUCKET = process.env.SUPABASE_BUCKET || 'dms';
+const SUPA = process.env.SUPABASE_URL && (process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_KEY_1), BUCKET = process.env.SUPABASE_BUCKET || 'dms';
 const SUPA_MAX = 50 * 1024 * 1024, SUPA_BUDGET = +(process.env.SUPABASE_BUDGET_BYTES || 800 * 1024 * 1024);
 const ENV_DRIVE = (() => { try { return JSON.parse(process.env.DRIVE_ACCOUNTS || '[]'); } catch { return []; } })();
 const GC = { client_id: process.env.GOOGLE_CLIENT_ID, client_secret: process.env.GOOGLE_CLIENT_SECRET };
@@ -35,7 +35,9 @@ async function driveGet(key) {
   const r = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`, { headers: { Authorization: 'Bearer ' + await driveToken(a) } });
   if (!r.ok) throw new Error('Drive download failed ' + r.status); return Readable.fromWeb(r.body);
 }
-const sH = { Authorization: 'Bearer ' + process.env.SUPABASE_SERVICE_KEY, apikey: process.env.SUPABASE_SERVICE_KEY || '' };
+const _k = process.env.SUPABASE_SERVICE_KEY || ((process.env.SUPABASE_KEY_1 || '') + (process.env.SUPABASE_KEY_2 || ''));
+// legacy service_role keys are JWTs (send as Bearer too); new sb_secret_ keys go in apikey only
+const sH = _k.startsWith('eyJ') ? { Authorization: 'Bearer ' + _k, apikey: _k } : { apikey: _k };
 async function supaPut(f) {
   const key = crypto.randomBytes(16).toString('hex');
   const r = await fetch(`${process.env.SUPABASE_URL}/storage/v1/object/${BUCKET}/${key}`, { method: 'POST', headers: { ...sH, 'Content-Type': f.mime || 'application/octet-stream', 'Content-Length': String(f.size) }, body: fs.createReadStream(f.path), duplex: 'half' });
