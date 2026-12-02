@@ -40,6 +40,7 @@ CREATE INDEX IF NOT EXISTS idx_versions_doc ON versions(document_id);
 CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_doc ON reviews(document_id);
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS response TEXT NOT NULL DEFAULT '';
-ALTER TABLE projects ADD COLUMN IF NOT EXISTS description TEXT;`;
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS description TEXT;
+UPDATE documents SET discipline = CASE discipline WHEN 'Architectural' THEN 'معماري' WHEN 'Structural' THEN 'إنشائي' WHEN 'Mechanical' THEN 'ميكانيكا' WHEN 'Electrical' THEN 'كهرباء' WHEN 'Civil' THEN 'مدني' WHEN 'General' THEN 'عام' ELSE discipline END WHERE discipline IN ('Architectural','Structural','Mechanical','Electrical','Civil','General');`;
 const ready = raw(SCHEMA);
 module.exports = { q: async (s, p) => { await ready; return run(s, p); }, tx: async fn => { await ready; return tx(fn); }, DATA, ready };
