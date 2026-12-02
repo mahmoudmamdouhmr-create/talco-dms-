@@ -193,6 +193,13 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   });
   await audit(req.user.id, 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
 }));
+app.delete('/api/documents/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
+  const vs = await q('SELECT backend, storage_key FROM versions WHERE document_id=$1', [d.id]); let failed = 0;
+  for (const v of vs) { try { await storage.remove(v); } catch (e) { failed++; console.error('file delete failed', d.code, e.message); } }
+  await tx(async t => { await t('DELETE FROM reviews WHERE document_id=$1', [d.id]); await t('DELETE FROM notifications WHERE document_id=$1', [d.id]); await t('DELETE FROM versions WHERE document_id=$1', [d.id]); await t('DELETE FROM documents WHERE id=$1', [d.id]); });
+  await audit(req.user.id, 'document_delete', d.code + ' - ' + d.title + ' (' + vs.length + ' files' + (failed ? ', ' + failed + ' failed to delete from storage' : '') + ')'); res.json({ ok: true, files: vs.length, failed });
+}));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
   if (!d || !req.file) return res.status(400).json({ error: 'طلب غير صالح' });
