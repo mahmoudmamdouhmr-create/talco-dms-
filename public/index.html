@@ -385,7 +385,9 @@ function prHtml(r){const items=r.items||[],t=prTot(items);const MIN=16,n=Math.ma
  <tr>${lbl('تاريخ التسليم:',44)}${blank(2)}<td colspan="3" style="${td}font-weight:700">منفذ الطلب:</td></tr>
  <tr><td colspan="7" style="${td}font-weight:700;height:52px;border-bottom:0;border-inline-start:0;border-inline-end:0;vertical-align:top">اسم المستلم وتوقيعه:</td></tr>
  </table></div></div>`}
-async function prPdf(r){toast('يتم إنشاء الملف');await loadJS('https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js');await loadJS('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js');
+async function prPdf(r){toast('يتم إنشاء الملف');
+ try{const pn=projects.find(p=>p.id==r.project_id);const body={...r,project_name:r.project_name||(pn&&pn.name)||''};const rs=await fetch('/api/pr-pdf',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!rs.ok)throw new Error('x');const bl=await rs.blob();const u=URL.createObjectURL(bl),a=document.createElement('a');a.href=u;a.download=String(r.number).replace(/[^\w\-]+/g,'_')+'.pdf';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),4000);return}catch(e){toast('تعذر استخدام نموذج الإكسل، تم إنشاء نسخة بديلة')}
+await loadJS('https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js');await loadJS('https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js');
  const box=document.createElement('div');box.setAttribute('data-notr','1');box.style.cssText='position:fixed;left:-10000px;top:0;width:794px;background:#fff;z-index:-1';box.innerHTML=prHtml(r);document.body.appendChild(box);
  try{if(document.fonts&&document.fonts.ready)await document.fonts.ready;await new Promise(x=>setTimeout(x,300));const cv=await html2canvas(box.firstElementChild,{scale:2.5,backgroundColor:'#ffffff',useCORS:true});
   const {jsPDF}=window.jspdf,doc=new jsPDF({unit:'mm',format:'a4',compress:true}),W=210,H=297,imgH=cv.height/cv.width*W,im=c=>c.toDataURL('image/jpeg',.95);
