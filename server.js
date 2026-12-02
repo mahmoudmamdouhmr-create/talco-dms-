@@ -200,7 +200,7 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
   const { project, folder, q: qs, type, status, response } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
   if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); w.push(`d.folder_id IN ${SUBTREE('$' + a.length)}`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
   if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
-  if (qs) { a.push(`%${qs}%`); const n = '$' + a.length; w.push(`(d.title ILIKE ${n} OR d.code ILIKE ${n} OR d.description ILIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND v.original_name ILIKE ${n}))`); }
+  if (qs) { a.push(`%${String(qs).replace(/[\\%_]/g, c => '\\' + c)}%`); const n = 'ar_norm($' + a.length + ')'; w.push(`(ar_norm(d.title) LIKE ${n} OR ar_norm(d.code) LIKE ${n} OR ar_norm(d.description) LIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND ar_norm(v.original_name) LIKE ${n}))`); }
   res.json(await q(`SELECT d.*, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
     FROM documents d JOIN projects p ON p.id=d.project_id LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
@@ -266,6 +266,17 @@ app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single
   const rev = d.current_rev + 1; const s = await stash(req.file);
   await tx(async t => { await addVersion(t, d.id, rev, req.user.id, s, req.body.note); await t("UPDATE documents SET current_rev=$1, status='draft', updated_at=now() WHERE id=$2", [rev, d.id]); });
   await audit(req.user.id, 'version_add', `${d.code} rev ${rev}`); res.json({ rev });
+}));
+app.get('/api/versions/:id/view', auth, wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.code FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]);
+  if (!v) return res.status(404).json({ error: 'غير موجود' });
+  const ext = (v.original_name.split('.').pop() || '').toLowerCase();
+  const MT = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+  if (!MT[ext]) return res.status(415).json({ error: 'المعاينة متاحة لملفات PDF والصور فقط' });
+  const stream = await storage.get(v);
+  res.setHeader('Content-Disposition', "inline; filename*=UTF-8''" + encodeURIComponent(v.original_name));
+  res.setHeader('Content-Type', MT[ext]); res.setHeader('X-Content-Type-Options', 'nosniff');
+  stream.pipe(res);
 }));
 app.get('/api/versions/:id/download', auth, wrap(async (req, res) => {
   const v = await one('SELECT v.*,d.code FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]);
