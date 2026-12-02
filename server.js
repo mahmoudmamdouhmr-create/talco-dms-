@@ -412,6 +412,26 @@ app.get('/api/purchase-requests', auth, wrap(async (req, res) => {
   const ord = `${SORTS[req.query.sort] || 'p.pr_date'} ${req.query.dir === 'asc' ? 'ASC' : 'DESC'}, p.id DESC`;
   res.json((await q(`${PRSEL} WHERE ${w.join(' AND ')} ORDER BY ${ord} LIMIT 500`, a)).map(prOut));
 }));
+
+// ---- PR PDF from the company's Excel template (LibreOffice) ----
+const { execFile } = require('child_process');
+let prPdfBusy = Promise.resolve();
+app.post('/api/pr-pdf', auth, wrap(async (req, res) => {
+  const b = req.body || {}; const items = Array.isArray(b.items) ? b.items.slice(0, 120) : [];
+  const num = v => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
+  const data = { number: String(b.number || '').slice(0, 60), pr_date: String(b.pr_date || '').slice(0, 10), project_name: String(b.project_name || '').slice(0, 300), supplier: String(b.supplier || '').slice(0, 300), requester_name: String(b.requester_name || '').slice(0, 120), requester_title: String(b.requester_title || '').slice(0, 120), manager: String(b.manager || '').slice(0, 120), notes: String(b.notes || '').slice(0, 2000), category: String(b.category || '').slice(0, 120), items: items.map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 600), unit: String(i.unit || '').slice(0, 40), qty: num(i.qty), price: num(i.price) })) };
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
+  const run = async () => {
+    const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'pr-')); const jf = path2.join(dir, 'd.json'); fs2.writeFileSync(jf, JSON.stringify(data));
+    try {
+      await new Promise((ok, no) => execFile('python3', [path2.join(__dirname, 'pr_fill.py'), jf, dir], { timeout: 100000 }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok()));
+      return fs2.readFileSync(path2.join(dir, 'pr.pdf'));
+    } finally { fs2.rm(dir, { recursive: true, force: true }, () => {}); }
+  };
+  const job = prPdfBusy.then(run, run); prPdfBusy = job.catch(() => {});
+  let pdf; try { pdf = await job; } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
+  res.set('Content-Type', 'application/pdf'); res.send(pdf);
+}));
 app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); res.json(prOut(r)); }));
 const prFields = (b, req) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(b.pr_date || '') ? b.pr_date : new Date().toISOString().slice(0, 10);
