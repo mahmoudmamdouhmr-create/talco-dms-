@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY . .
+RUN mkdir -p /usr/local/share/fonts/majalla && cat majalla.b64.0* | base64 -d > /usr/local/share/fonts/majalla/majalla.ttf && cat majallab.b64.0* | base64 -d > /usr/local/share/fonts/majalla/majallab.ttf && fc-cache -f && fc-list | grep -i majalla
 ENV NODE_ENV=production DATA_DIR=/data PORT=3000
 VOLUME /data
 EXPOSE 3000
