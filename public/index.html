@@ -152,7 +152,7 @@ const go=async()=>{try{await api('/login',{method:'POST',body:{username:$('#u').
 async function load(light){if(!(light&&projects&&users)){[projects,users]=await Promise.all([api('/projects'),api('/users')])}
  if(!S.project||!projects.find(p=>p.id==S.project))S.project=projects[0]?.id||null;
  const qs=new URLSearchParams({...(S.project&&{project:S.project}),...(S.folder&&{folder:S.folder}),...(S.disc&&{discipline:S.disc}),...(S.q&&{q:S.q}),...(S.type&&{type:S.type}),...(S.status&&{response:S.status})});
- const [fo,dc,nf,sm]=await Promise.all([S.project?api(`/projects/${S.project}/folders`):[],S.project?api('/documents?'+qs):[],light&&notifs?notifs:api('/notifications'),S.project&&S.view==='docs'?api(`/projects/${S.project}/summary${S.type?'?type='+S.type:''}`):[]]);folders=fo;docs=dc;notifs=nf;SM=sm;render()}
+ const [fo,dc,nf,sm]=await Promise.all([S.project?api(`/projects/${S.project}/folders`):[],S.project?api('/documents?'+qs):[],light&&notifs?notifs:api('/notifications'),S.project&&S.view==='docs'&&S.folder?api(`/projects/${S.project}/summary?folder=${(folders.find(f=>f.id==S.folder)||{}).parent_id||S.folder}${S.type?'&type='+S.type:''}`):[]]);folders=fo;docs=dc;notifs=nf;SM=sm;render()}
 const TITLES={dash:'لوحة المتابعة',docs:'المستندات',mine:'بانتظار مراجعتي',users:'المستخدمون',storage:'التخزين',audit:'سجل النشاط'};
 function render(){document.querySelectorAll('.langfix').forEach(x=>x.remove());
  const unread=notifs.filter(n=>!n.read).length,pending=docs.filter(d=>d.status==='under_review'&&d.reviewer_id===me.id).length;
