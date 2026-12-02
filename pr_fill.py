@@ -104,7 +104,7 @@ ws.row_dimensions[sup].height = max(31.2, 15.5 * lines(data.get('supplier'), 28)
 if n > 30: ws.page_setup.fitToHeight = 0
 
 x = os.path.join(out, 'pr.xlsx'); wb.save(x)
-prof = tempfile.mkdtemp(prefix='lo')
+prof = os.environ.get('LO_PROFILE') or tempfile.mkdtemp(prefix='lo')
 subprocess.run(['soffice', f'-env:UserInstallation=file://{prof}', '--headless', '--convert-to', 'pdf', '--outdir', out, x],
                check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 print(os.path.join(out, 'pr.pdf'))
