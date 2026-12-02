@@ -387,9 +387,31 @@ const PR_ROLES = ['admin', 'doc_controller', 'engineer'];
 const num = v => { const n = parseFloat(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/[^\d.\-]/g, '')); return Number.isFinite(n) ? n : null; };
 const cleanItems = items => (Array.isArray(items) ? items : []).map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 1000), unit: String(i.unit || '').slice(0, 40), qty: num(i.qty), price: num(i.price) })).filter(i => i.desc.trim() || i.ref.trim() || i.qty != null || i.price != null).slice(0, 200);
 const prTotals = items => { let sub = 0, priced = false; for (const i of items) if (i.qty != null && i.price != null) { sub += i.qty * i.price; priced = true; } const r2 = x => Math.round(x * 100) / 100; return priced ? { sub: r2(sub), vat: r2(sub * 0.15), total: r2(sub * 1.15) } : null; };
-const PRSEL = `SELECT p.id, p.project_id, p.number, p.category, to_char(p.pr_date,'YYYY-MM-DD') pr_date, p.requester_id, p.requester_name, p.requester_title, p.supplier, p.manager, p.notes, p.status, p.items, p.discipline, p.created_at, p.updated_at, pr.name project_name, pr.code project_code FROM purchase_requests p JOIN projects pr ON pr.id=p.project_id`;
+const PRSEL = `SELECT p.id, p.project_id, p.number, p.category, to_char(p.pr_date,'YYYY-MM-DD') pr_date, p.requester_id, p.requester_name, p.requester_title, p.supplier, p.manager, p.notes, p.status, p.items, p.discipline, p.created_by, p.version, p.att_name, p.att_size, p.created_at, p.updated_at, pr.name project_name, pr.code project_code FROM purchase_requests p JOIN projects pr ON pr.id=p.project_id`;
 const DCODE = { ELEC: 'كهرباء', MECH: 'ميكانيكا', ARCH: 'معماري', STR: 'إنشائي', CIV: 'مدني', GEN: 'عام' };
-const prOut = r => ({ ...r, discipline: r.discipline || DCODE[String(r.number).split('-')[1]] || '', items: typeof r.items === 'string' ? JSON.parse(r.items) : r.items, totals: prTotals(typeof r.items === 'string' ? JSON.parse(r.items) : r.items) });
+const prCanEdit = (r, u) => PR_ROLES.includes(u.role) && (r.status === 'draft' ? (u.role === 'admin' || r.requester_id === u.id || r.created_by === u.id) : (u.role === 'admin' || r.requester_id === u.id));
+const prOut = (r, u) => { const items = typeof r.items === 'string' ? JSON.parse(r.items) : r.items; const o = { ...r, discipline: r.discipline || DCODE[String(r.number).split('-')[1]] || '', items, totals: prTotals(items), has_att: !!r.att_name };
+  if (u) { o.can_edit = prCanEdit(r, u); o.can_attach = PR_ROLES.includes(u.role) && (!r.att_name || o.can_edit); } return o; };
+const sha = t => crypto.createHash('sha256').update(t).digest('hex');
+const snapOf = c => JSON.stringify({ number: c.number, category: c.category, discipline: c.discipline || DCODE[String(c.number).split('-')[1]] || '', pr_date: typeof c.pr_date === 'string' ? c.pr_date.slice(0, 10) : new Date(c.pr_date).toISOString().slice(0, 10), requester_name: c.requester_name || '', requester_title: c.requester_title || '', supplier: c.supplier || '', manager: c.manager || '', notes: c.notes || '', status: c.status, project_name: c.project_name || '', items: cleanItems(typeof c.items === 'string' ? JSON.parse(c.items) : c.items) });
+const supaUsedAll = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(size),0) FROM pr_versions WHERE backend='supabase' AND deleted_at IS NULL) b")).b;
+// freeze the current state of a non-draft PR as a new version (hash-chained); the PDF snapshot is rendered from the frozen data
+async function prSnapshot(prId, user, why) {
+  const c = await one(`${PRSEL} WHERE p.id=$1`, [prId]); const data = snapOf(c); const last = await one('SELECT version,hash FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [prId]);
+  const ver = (last ? last.version : 0) + 1, prev = last ? last.hash : '';
+  const v = await one('INSERT INTO pr_versions(pr_id,version,data_text,hash,prev_hash,created_by,created_by_name) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id', [prId, ver, data, sha(prev + data), prev, user ? user.id : null, user ? user.full_name : null]);
+  await q('UPDATE purchase_requests SET version=$2 WHERE id=$1', [prId, ver]); await audit(user ? user.id : null, 'pr_version', `${c.number} → إصدار ${ver}${why ? ' (' + why + ')' : ''}`);
+  return { id: v.id, version: ver };
+}
+async function prVersionPdf(vid) {
+  const v = await one('SELECT * FROM pr_versions WHERE id=$1', [vid]); if (!v || v.deleted_at || !v.data_text) throw new Error('الإصدار غير متاح');
+  if (v.storage_key) return v;
+  const pdf = await renderPrPdf(cleanPrData(JSON.parse(v.data_text))); const f = path.join(DATA, 'tmp', 'v' + crypto.randomBytes(6).toString('hex') + '.pdf'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, pdf);
+  const r = await storage.put({ path: f, name: 'pr.pdf', size: pdf.length, mime: 'application/pdf' }, await supaUsedAll());
+  await q('UPDATE pr_versions SET backend=$2, storage_key=$3, size=$4, pdf_hash=$5 WHERE id=$1 AND storage_key IS NULL', [vid, r.backend, r.key, pdf.length, sha(pdf.toString('latin1'))]);
+  return one('SELECT * FROM pr_versions WHERE id=$1', [vid]);
+}
+const bgPdf = vid => setTimeout(() => prVersionPdf(vid).catch(e => console.error('version pdf failed', e.message)), 50);
 app.get('/api/projects/:id/pr-suggest', auth, wrap(async (req, res) => {
   const pid = +req.params.id; const col = async c => (await q(`SELECT ${c} v FROM purchase_requests WHERE project_id=$1 AND deleted_at IS NULL AND COALESCE(${c},'')<>'' GROUP BY ${c} ORDER BY COUNT(*) DESC, ${c} LIMIT 100`, [pid])).map(r => r.v);
   const units = (await q(`SELECT i->>'unit' v FROM purchase_requests p, jsonb_array_elements(p.items) i WHERE p.project_id=$1 AND p.deleted_at IS NULL AND COALESCE(i->>'unit','')<>'' GROUP BY 1 ORDER BY COUNT(*) DESC, 1 LIMIT 60`, [pid])).map(r => r.v);
@@ -410,36 +432,25 @@ app.get('/api/purchase-requests', auth, wrap(async (req, res) => {
   if (req.query.q) { a.push('%' + String(req.query.q).trim() + '%'); w.push(`(ar_norm(p.number) LIKE ar_norm($${a.length}) OR ar_norm(p.category) LIKE ar_norm($${a.length}) OR ar_norm(p.supplier) LIKE ar_norm($${a.length}) OR ar_norm(p.requester_name) LIKE ar_norm($${a.length}) OR ar_norm(p.items::text) LIKE ar_norm($${a.length}))`); }
   const SORTS = { date: 'p.pr_date', number: 'p.number', category: 'p.category', updated: 'p.updated_at', created: 'p.id' };
   const ord = `${SORTS[req.query.sort] || 'p.pr_date'} ${req.query.dir === 'asc' ? 'ASC' : 'DESC'}, p.id DESC`;
-  res.json((await q(`${PRSEL} WHERE ${w.join(' AND ')} ORDER BY ${ord} LIMIT 500`, a)).map(prOut));
+  res.json((await q(`${PRSEL} WHERE ${w.join(' AND ')} ORDER BY ${ord} LIMIT 500`, a)).map(r => prOut(r, req.user)));
 }));
 
 // ---- PR PDF from the company's Excel template (LibreOffice) ----
-const { execFile } = require('child_process');
+const { execFile } = require('child_process'), osx = require('os');
 let prPdfBusy = Promise.resolve();
+const LO_PROFILE = path.join(osx.tmpdir(), 'lo-profile');
+const cleanPrData = b => { const items = Array.isArray(b.items) ? b.items.slice(0, 200) : []; const nm = v => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
+  return { number: String(b.number || '').slice(0, 60), pr_date: String(b.pr_date || '').slice(0, 10), project_name: String(b.project_name || '').slice(0, 300), supplier: String(b.supplier || '').slice(0, 300), requester_name: String(b.requester_name || '').slice(0, 120), requester_title: String(b.requester_title || '').slice(0, 120), manager: String(b.manager || '').slice(0, 120), notes: String(b.notes || '').slice(0, 2000), category: String(b.category || '').slice(0, 120), items: items.map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 1000), unit: String(i.unit || '').slice(0, 40), qty: nm(i.qty), price: nm(i.price) })) }; };
+const renderPrPdf = data => { const run = async () => {
+    const dir = fs.mkdtempSync(path.join(osx.tmpdir(), 'pr-')); const jf = path.join(dir, 'd.json'); fs.writeFileSync(jf, JSON.stringify(data));
+    try { await new Promise((ok, no) => execFile('python3', [path.join(__dirname, 'pr_fill.py'), jf, dir], { timeout: 100000, env: { ...process.env, LO_PROFILE } }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok())); return fs.readFileSync(path.join(dir, 'pr.pdf')); }
+    finally { fs.rm(dir, { recursive: true, force: true }, () => {}); } };
+  const job = prPdfBusy.then(run, run); prPdfBusy = job.catch(() => {}); return job; };
 app.post('/api/pr-pdf', auth, wrap(async (req, res) => {
-  const b = req.body || {}; const items = Array.isArray(b.items) ? b.items.slice(0, 120) : [];
-  const num = v => (v === null || v === undefined || v === '' || isNaN(+v)) ? null : +v;
-  const data = { number: String(b.number || '').slice(0, 60), pr_date: String(b.pr_date || '').slice(0, 10), project_name: String(b.project_name || '').slice(0, 300), supplier: String(b.supplier || '').slice(0, 300), requester_name: String(b.requester_name || '').slice(0, 120), requester_title: String(b.requester_title || '').slice(0, 120), manager: String(b.manager || '').slice(0, 120), notes: String(b.notes || '').slice(0, 2000), category: String(b.category || '').slice(0, 120), items: items.map(i => ({ ref: String(i.ref || '').slice(0, 200), desc: String(i.desc || '').slice(0, 600), unit: String(i.unit || '').slice(0, 40), qty: num(i.qty), price: num(i.price) })) };
-  const fs2 = require('fs'), os2 = require('os'), path2 = require('path');
-  const run = async () => {
-    const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'pr-')); const jf = path2.join(dir, 'd.json'); fs2.writeFileSync(jf, JSON.stringify(data));
-    try {
-      await new Promise((ok, no) => execFile('python3', [path2.join(__dirname, 'pr_fill.py'), jf, dir], { timeout: 100000 }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok()));
-      return fs2.readFileSync(path2.join(dir, 'pr.pdf'));
-    } finally { fs2.rm(dir, { recursive: true, force: true }, () => {}); }
-  };
-  const job = prPdfBusy.then(run, run); prPdfBusy = job.catch(() => {});
-  let pdf; try { pdf = await job; } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
+  let pdf; try { pdf = await renderPrPdf(cleanPrData(req.body || {})); } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
   res.set('Content-Type', 'application/pdf'); res.send(pdf);
 }));
-app.get('/api/pr-pdf-selftest', wrap(async (req, res) => {
-  if (req.query.k !== 'tk7f2q9x') return res.status(404).end();
-  const fs2 = require('fs'), os2 = require('os'), path2 = require('path'); const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'pt-')); const jf = path2.join(dir, 'd.json');
-  fs2.writeFileSync(jf, JSON.stringify({ number: 'KFH-ELEC-034', pr_date: '2026-11-21', project_name: 'أعمال صيانة جناح  5 بمستشفي الحرس الوطني', supplier: 'ITTC/EMT\nDECODUCT/PVC', requester_name: 'م.محمود ممدوح', requester_title: 'مهندس كهرباء', manager: 'م.محمود السبع', category: 'شراء مواد', notes: '', items: [{ ref: '104-114\n119-129', desc: 'EMT ADAPTOR (ITTC) 25MM-\nملي بوش 25مم حديد', unit: 'PCS', qty: 1000 }, { desc: 'EMT Coupling 25 mm(ITTC)\nجلبه حديد', unit: 'PCS', qty: 600 }, { desc: 'شحم PIPE GREASE', unit: 'PCS', qty: 5 }] }));
-  try { await new Promise((ok, no) => execFile('python3', [path2.join(__dirname, 'pr_fill.py'), jf, dir], { timeout: 100000 }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok())); res.set('Content-Type', 'application/pdf'); res.send(fs2.readFileSync(path2.join(dir, 'pr.pdf'))); }
-  catch (e) { res.status(500).json({ error: e.message }); } finally { fs2.rm(dir, { recursive: true, force: true }, () => {}); }
-}));
-app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); res.json(prOut(r)); }));
+app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); const o = prOut(r, req.user); const lv = await one('SELECT version,data_text FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [r.id]); o.integrity = !lv ? (r.status === 'draft' ? 'draft' : 'none') : (!lv.data_text ? 'unknown' : ((a, b) => { a = JSON.parse(a); b = JSON.parse(b); delete a.project_name; delete b.project_name; return JSON.stringify(a) === JSON.stringify(b); })(lv.data_text, snapOf(r)) ? 'ok' : 'mismatch'); res.json(o); }));
 const prFields = (b, req) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(b.pr_date || '') ? b.pr_date : new Date().toISOString().slice(0, 10);
   return { number: String(b.number || '').trim().slice(0, 60), category: String(b.category || '').trim().slice(0, 120), pr_date: date, requester_name: String(b.requester_name || req.user.full_name).trim().slice(0, 120), requester_title: String(b.requester_title || '').trim().slice(0, 120), supplier: String(b.supplier || '').trim().slice(0, 300), manager: String(b.manager || '').trim().slice(0, 120), notes: String(b.notes || '').trim().slice(0, 2000), discipline: String(b.discipline || '').trim().slice(0, 60), status: PR_STATUS.includes(b.status) ? b.status : 'draft', items: JSON.stringify(cleanItems(b.items)) };
@@ -449,14 +460,15 @@ app.post('/api/purchase-requests', auth, need(...PR_ROLES), wrap(async (req, res
   const f = prFields(req.body, req); if (!f.number) return res.status(400).json({ error: 'رقم الطلب مطلوب' }); if (!f.category) return res.status(400).json({ error: 'نوع الطلب مطلوب' });
   if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL', [pid, f.number])) return res.status(400).json({ error: 'رقم الطلب مستخدم من قبل' });
   const r = await one(`INSERT INTO purchase_requests(project_id,number,category,pr_date,requester_id,requester_name,requester_title,supplier,manager,notes,status,items,created_by,discipline) VALUES($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$5,$13) RETURNING id`, [pid, f.number, f.category, f.pr_date, req.user.id, f.requester_name, f.requester_title, f.supplier, f.manager, f.notes, f.status, f.items, f.discipline]);
-  await audit(req.user.id, 'pr_create', f.number + ' - ' + f.category); res.json({ id: r.id });
+  await audit(req.user.id, 'pr_create', f.number + ' - ' + f.category); if (f.status !== 'draft') { const sv = await prSnapshot(r.id, req.user, 'إنشاء'); bgPdf(sv.id); } res.json({ id: r.id });
 }));
 app.patch('/api/purchase-requests/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
   const cur = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!cur) return res.status(404).json({ error: 'غير موجود' });
+  if (!prCanEdit(cur, req.user)) return res.status(403).json({ error: cur.status === 'draft' ? 'المسودة يعدلها منشئها فقط' : 'الطلب مقفل للتعديل: المدير أو مقدم الطلب الأصلي فقط' });
   const f = prFields({ ...req.body, requester_name: req.body.requester_name || cur.requester_name }, req); if (!f.number) return res.status(400).json({ error: 'رقم الطلب مطلوب' }); if (!f.category) return res.status(400).json({ error: 'نوع الطلب مطلوب' });
   if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL AND id<>$3', [cur.project_id, f.number, cur.id])) return res.status(400).json({ error: 'رقم الطلب مستخدم من قبل' });
   await q(`UPDATE purchase_requests SET number=$2,category=$3,pr_date=$4::date,requester_name=$5,requester_title=$6,supplier=$7,manager=$8,notes=$9,status=$10,items=$11::jsonb,discipline=$12,updated_at=now() WHERE id=$1`, [cur.id, f.number, f.category, f.pr_date, f.requester_name, f.requester_title, f.supplier, f.manager, f.notes, f.status, f.items, f.discipline]);
-  await audit(req.user.id, f.status !== cur.status ? 'pr_status' : 'pr_edit', f.number + (f.status !== cur.status ? ' → ' + f.status : '')); res.json({ ok: true });
+  await audit(req.user.id, f.status !== cur.status ? 'pr_status' : 'pr_edit', f.number + (f.status !== cur.status ? ' → ' + f.status : '')); let ver = cur.version; if (f.status !== 'draft') { const sv = await prSnapshot(cur.id, req.user, f.status !== cur.status ? 'تغيير الحالة' : 'تعديل'); ver = sv.version; bgPdf(sv.id); } res.json({ ok: true, version: ver });
 }));
 app.post('/api/purchase-requests/:id/duplicate', auth, need(...PR_ROLES), wrap(async (req, res) => {
   const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
@@ -468,7 +480,83 @@ app.post('/api/purchase-requests/:id/duplicate', auth, need(...PR_ROLES), wrap(a
 }));
 app.delete('/api/purchase-requests/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
   const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
+  if (!prCanEdit(c, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية حذف هذا الطلب' });
   await q('UPDATE purchase_requests SET deleted_at=now(), deleted_by=$2 WHERE id=$1', [c.id, req.user.id]); await audit(req.user.id, 'pr_trash', c.number); res.json({ ok: true });
+}));
+
+// ---- versions ----
+app.get('/api/purchase-requests/:id/versions', auth, wrap(async (req, res) => {
+  const rows = await q('SELECT id,version,hash,prev_hash,created_by_name,created_at,deleted_at,(storage_key IS NOT NULL) has_pdf,data_text FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC', [+req.params.id]);
+  const asc = rows.slice().reverse(); const bad = new Set(); let prev = '';
+  for (const v of asc) { if (v.prev_hash !== prev) bad.add(v.id); if (v.data_text && sha(v.prev_hash + v.data_text) !== v.hash) bad.add(v.id); prev = v.hash; }
+  res.json(rows.map(v => { let st = null, tot = null; if (v.data_text) { try { const d = JSON.parse(v.data_text); st = d.status; const t = prTotals(d.items); tot = t && t.total; } catch {} } return { id: v.id, version: v.version, hash: v.hash.slice(0, 10), created_by_name: v.created_by_name, created_at: v.created_at, deleted: !!v.deleted_at, has_pdf: v.has_pdf, status: st, total: tot, ok: !bad.has(v.id) }; }));
+}));
+app.get('/api/pr-versions/:id/pdf', auth, wrap(async (req, res) => {
+  const v0 = await one('SELECT v.*,p.number FROM pr_versions v JOIN purchase_requests p ON p.id=v.pr_id WHERE v.id=$1', [+req.params.id]); if (!v0 || v0.deleted_at) return res.status(404).json({ error: 'غير موجود' });
+  const v = await prVersionPdf(v0.id); const stream = await storage.get(v);
+  res.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(`${v0.number}-v${v0.version}.pdf`)); res.setHeader('Content-Type', 'application/pdf'); stream.pipe(res);
+}));
+app.delete('/api/pr-versions/:id', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,p.number,p.status,p.requester_id,p.created_by,p.version cur FROM pr_versions v JOIN purchase_requests p ON p.id=v.pr_id WHERE v.id=$1 AND v.deleted_at IS NULL', [+req.params.id]); if (!v) return res.status(404).json({ error: 'غير موجود' });
+  if (!prCanEdit(v, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية' }); if (v.version === v.cur) return res.status(400).json({ error: 'لا يمكن حذف الإصدار الحالي' });
+  if (v.storage_key) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); } catch (e) { console.error(e.message); } }
+  await q('UPDATE pr_versions SET deleted_at=now(), data_text=NULL, storage_key=NULL, backend=NULL WHERE id=$1', [v.id]); await audit(req.user.id, 'pr_version_delete', `${v.number} إصدار ${v.version}`); res.json({ ok: true });
+}));
+app.post('/api/pr-versions/:id/restore', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,p.number pn,p.status ps,p.requester_id,p.created_by FROM pr_versions v JOIN purchase_requests p ON p.id=v.pr_id WHERE v.id=$1 AND v.deleted_at IS NULL AND p.deleted_at IS NULL', [+req.params.id]); if (!v || !v.data_text) return res.status(404).json({ error: 'غير موجود' });
+  if (!prCanEdit({ status: v.ps, requester_id: v.requester_id, created_by: v.created_by }, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية' });
+  const d = JSON.parse(v.data_text);
+  await q('UPDATE purchase_requests SET category=$2,pr_date=$3::date,requester_name=$4,requester_title=$5,supplier=$6,manager=$7,notes=$8,status=$9,items=$10::jsonb,discipline=$11,updated_at=now() WHERE id=$1', [v.pr_id, d.category, d.pr_date, d.requester_name, d.requester_title, d.supplier, d.manager, d.notes, d.status, JSON.stringify(d.items), d.discipline]);
+  await audit(req.user.id, 'pr_version_restore', `${v.pn} ← إصدار ${v.version}`); let ver = null; if (d.status !== 'draft') { const sv = await prSnapshot(v.pr_id, req.user, 'استرجاع إصدار ' + v.version); ver = sv.version; bgPdf(sv.id); } res.json({ ok: true, version: ver });
+}));
+// ---- signed original (scan) attachment ----
+app.post('/api/purchase-requests/:id/attachment', auth, need(...PR_ROLES), upload.single('file'), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NULL', [+req.params.id]); if (!c || !req.file) return res.status(404).json({ error: 'غير موجود' });
+  if (c.att_name && !prCanEdit(c, req.user)) { fs.unlink(req.file.path, () => {}); return res.status(403).json({ error: 'استبدال المرفق للمدير أو مقدم الطلب الأصلي فقط' }); }
+  const orig = Buffer.from(req.file.originalname, 'latin1').toString('utf8'); const ext = (orig.split('.').pop() || '').toLowerCase();
+  if (!['pdf', 'png', 'jpg', 'jpeg', 'webp', 'heic'].includes(ext)) { fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'المرفق يجب أن يكون PDF أو صورة' }); }
+  if (req.file.size > 30 * 1024 * 1024) { fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الحد الأقصى للمرفق 30 ميجابايت' }); }
+  const r = await storage.put({ path: req.file.path, name: orig, size: req.file.size, mime: req.file.mimetype }, await supaUsedAll());
+  if (c.att_key) { try { await storage.remove({ backend: c.att_backend, storage_key: c.att_key }); } catch (e) { console.error(e.message); } }
+  await q('UPDATE purchase_requests SET att_backend=$2,att_key=$3,att_name=$4,att_size=$5,att_mime=$6 WHERE id=$1', [c.id, r.backend, r.key, orig, req.file.size, req.file.mimetype]);
+  await audit(req.user.id, 'pr_attach', `${c.number} - ${orig}`); res.json({ ok: true, name: orig });
+}));
+app.get('/api/purchase-requests/:id/attachment', auth, wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND att_key IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'لا يوجد مرفق' });
+  const stream = await storage.get({ backend: c.att_backend, storage_key: c.att_key }); const ext = (c.att_name.split('.').pop() || '').toLowerCase();
+  const MT = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+  res.setHeader('Content-Disposition', (req.query.view ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(c.att_name)); res.setHeader('Content-Type', MT[ext] || c.att_mime || 'application/octet-stream'); res.setHeader('X-Content-Type-Options', 'nosniff'); stream.pipe(res);
+}));
+app.delete('/api/purchase-requests/:id/attachment', auth, need(...PR_ROLES), wrap(async (req, res) => {
+  const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND att_key IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'لا يوجد مرفق' });
+  if (!prCanEdit(c, req.user)) return res.status(403).json({ error: 'لا تملك صلاحية' });
+  try { await storage.remove({ backend: c.att_backend, storage_key: c.att_key }); } catch (e) { console.error(e.message); }
+  await q('UPDATE purchase_requests SET att_backend=NULL,att_key=NULL,att_name=NULL,att_size=NULL,att_mime=NULL WHERE id=$1', [c.id]); await audit(req.user.id, 'pr_attach_delete', c.number); res.json({ ok: true });
+}));
+// ---- import old PRs from Excel files in the company template ----
+app.post('/api/purchase-requests/import', auth, need(...PR_ROLES), upload.array('files', 60), wrap(async (req, res) => {
+  const files = req.files || []; const cleanup = () => files.forEach(f => fs.unlink(f.path, () => {}));
+  try {
+    const pid = +req.body.project_id; const pr = await one('SELECT id,code,name FROM projects WHERE id=$1', [pid]); if (!pr) return res.status(400).json({ error: 'اختر المشروع' }); if (!files.length) return res.status(400).json({ error: 'اختر ملفاً واحداً على الأقل' });
+    const status = PR_STATUS.includes(req.body.status) ? req.body.status : 'received';
+    const mf = path.join(DATA, 'tmp', 'm' + crypto.randomBytes(6).toString('hex') + '.json'); fs.mkdirSync(path.dirname(mf), { recursive: true });
+    fs.writeFileSync(mf, JSON.stringify(files.map(f => ({ path: f.path, name: Buffer.from(f.originalname, 'latin1').toString('utf8') }))));
+    const out = await new Promise((ok, no) => execFile('python3', [path.join(__dirname, 'pr_parse.py'), mf], { timeout: 100000, maxBuffer: 50e6 }, (e, so) => { fs.unlink(mf, () => {}); e ? no(new Error('تعذر قراءة الملفات')) : ok(JSON.parse(so)); }));
+    const results = []; let imported = 0;
+    for (const f of out) {
+      if (f.error) { results.push({ file: f.file, state: 'error', reason: f.error }); continue; }
+      for (const p of f.prs) {
+        const number = String(p.number).trim(); const row = { file: f.file, number };
+        if (await one('SELECT id FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL', [pid, number])) { results.push({ ...row, state: 'dup', reason: 'الرقم موجود مسبقاً، لم يتم الاستيراد' }); continue; }
+        const disc = DCODE[number.split('-')[1]] || ''; const items = cleanItems(p.items); const warns = [];
+        if (!p.pr_date) warns.push('التاريخ غير مقروء، استُخدم تاريخ اليوم'); if (number.split('-')[0] !== pr.code) warns.push('رمز المشروع في الرقم يختلف عن المشروع المختار'); if (!disc) warns.push('التخصص غير معروف من الرقم');
+        const r = await one(`INSERT INTO purchase_requests(project_id,number,category,pr_date,requester_id,requester_name,requester_title,supplier,manager,notes,status,items,created_by,discipline) VALUES($1,$2,$3,$4::date,NULL,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13) RETURNING id`, [pid, number, 'غير محدد', /^\d{4}-\d{2}-\d{2}$/.test(p.pr_date || '') ? p.pr_date : new Date().toISOString().slice(0, 10), String(p.requester_name || '').slice(0, 120), String(p.requester_title || '').slice(0, 120), String(p.supplier || '').slice(0, 300), String(p.manager || '').slice(0, 120), String(p.notes || '').slice(0, 2000), status, JSON.stringify(items), req.user.id, disc || null]);
+        if (status !== 'draft') await prSnapshot(r.id, req.user, 'استيراد');
+        imported++; results.push({ ...row, state: 'ok', id: r.id, discipline: disc, items: items.length, warn: warns.join('، ') });
+      }
+    }
+    await audit(req.user.id, 'pr_import', `${imported} من ${results.length}`); res.json({ imported, results });
+  } finally { cleanup(); }
 }));
 app.post('/api/purchase-requests/:id/restore', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
@@ -477,7 +565,8 @@ app.post('/api/purchase-requests/:id/restore', auth, need('admin', 'doc_controll
 }));
 app.delete('/api/purchase-requests/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const c = await one('SELECT * FROM purchase_requests WHERE id=$1 AND deleted_at IS NOT NULL', [+req.params.id]); if (!c) return res.status(404).json({ error: 'غير موجود' });
-  await q('DELETE FROM purchase_requests WHERE id=$1', [c.id]); await audit(req.user.id, 'pr_purge', c.number); res.json({ ok: true });
+  for (const v of await q('SELECT backend,storage_key FROM pr_versions WHERE pr_id=$1 AND storage_key IS NOT NULL', [c.id])) { try { await storage.remove({ backend: v.backend, storage_key: v.storage_key }); } catch (e) { console.error(e.message); } } if (c.att_key) { try { await storage.remove({ backend: c.att_backend, storage_key: c.att_key }); } catch (e) { console.error(e.message); } }
+  await q('DELETE FROM pr_versions WHERE pr_id=$1', [c.id]); await q('DELETE FROM purchase_requests WHERE id=$1', [c.id]); await audit(req.user.id, 'pr_purge', c.number); res.json({ ok: true });
 }));
 const nightly = async () => { try { if (await storage.backupToDrive(`talco-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(await require('./backup').exportAll()))) console.log('backup uploaded'); } catch (e) { console.error('backup failed', e.message); } };
 if (require.main === module && process.env.NODE_ENV === 'production') { setTimeout(nightly, 60000); setInterval(nightly, 24 * 3600 * 1000); }
