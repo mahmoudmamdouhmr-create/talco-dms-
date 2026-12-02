@@ -3,9 +3,9 @@ const fs = require('fs'), path = require('path');
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 fs.mkdirSync(path.join(DATA, 'files'), { recursive: true }); fs.mkdirSync(path.join(DATA, 'tmp'), { recursive: true });
 let run, tx, raw;
-if (process.env.DATABASE_URL) {
+if (process.env.DATABASE_URL || process.env.DB_HOST) {
   const { Pool } = require('pg');
-  const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 });
+  const pool = new Pool({ ...(process.env.DATABASE_URL ? { connectionString: process.env.DATABASE_URL } : { host: process.env.DB_HOST, port: +(process.env.DB_PORT || 5432), user: process.env.DB_USER || 'postgres', password: process.env.DB_PASSWORD, database: process.env.DB_NAME || 'postgres' }), ssl: { rejectUnauthorized: false }, max: 5 });
   run = async (s, p) => (await pool.query(s, p)).rows;
   tx = async fn => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await fn(async (s, p) => (await c.query(s, p)).rows); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
   raw = s => pool.query(s);
