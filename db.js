@@ -65,6 +65,13 @@ UPDATE documents SET discipline = CASE discipline WHEN 'Architectural' THEN 'Ù…Ø
 UPDATE documents d SET folder_id = COALESCE((SELECT s.id FROM folders s WHERE s.parent_id=(SELECT x.id FROM (SELECT id, row_number() OVER (ORDER BY sort, id) rn FROM folders WHERE project_id=d.project_id AND parent_id IS NULL) x WHERE x.rn = (CASE WHEN d.type IN ('SD','DWG') THEN 1 ELSE 2 END)) AND s.name=d.discipline ORDER BY s.id LIMIT 1), (SELECT x.id FROM (SELECT id, row_number() OVER (ORDER BY sort, id) rn FROM folders WHERE project_id=d.project_id AND parent_id IS NULL) x WHERE x.rn = (CASE WHEN d.type IN ('SD','DWG') THEN 1 ELSE 2 END)), d.folder_id) WHERE d.folder_id IS NULL OR d.folder_id IN (SELECT id FROM folders WHERE parent_id IS NULL);
 CREATE TABLE IF NOT EXISTS purchase_requests(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL, number TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', pr_date DATE NOT NULL DEFAULT CURRENT_DATE, requester_id INTEGER, requester_name TEXT, requester_title TEXT, supplier TEXT, manager TEXT, notes TEXT, status TEXT NOT NULL DEFAULT 'draft', items JSONB NOT NULL DEFAULT '[]', created_by INTEGER, created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now(), deleted_at TIMESTAMPTZ, deleted_by INTEGER);
 CREATE INDEX IF NOT EXISTS pr_project ON purchase_requests(project_id);
-ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS discipline TEXT;`;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS discipline TEXT;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS att_backend TEXT;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS att_key TEXT;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS att_name TEXT;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS att_size BIGINT;
+ALTER TABLE purchase_requests ADD COLUMN IF NOT EXISTS att_mime TEXT;
+CREATE TABLE IF NOT EXISTS pr_versions(id SERIAL PRIMARY KEY, pr_id INTEGER NOT NULL, version INTEGER NOT NULL, data_text TEXT, hash TEXT NOT NULL, prev_hash TEXT NOT NULL DEFAULT '', pdf_hash TEXT, backend TEXT, storage_key TEXT, size BIGINT, created_by INTEGER, created_by_name TEXT, created_at TIMESTAMPTZ DEFAULT now(), deleted_at TIMESTAMPTZ, UNIQUE(pr_id,version));`;
 const ready = raw(SCHEMA);
 module.exports = { q: async (s, p) => { await ready; return run(s, p); }, tx: async fn => { await ready; return tx(fn); }, DATA, ready };
