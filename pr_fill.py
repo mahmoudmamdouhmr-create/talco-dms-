@@ -101,7 +101,29 @@ ws.merge_cells(f'B{notes}:G{notes}')
 a = copy.copy(ws[f'B{notes}'].alignment); a.wrap_text = True; a.vertical = 'center'; a.horizontal = 'right'; ws[f'B{notes}'].alignment = a
 ws.row_dimensions[notes].height = max(19.8, 15.5 * lines('\n'.join(nt), 70) + 6)
 ws.row_dimensions[sup].height = max(31.2, 15.5 * lines(data.get('supplier'), 28) + 6)
-if n > 30: ws.page_setup.fitToHeight = 0
+
+# Arabic typography: Arabic cells render in Noto Naskh Arabic (regular/bold as templated);
+# non-wrapped labels get a 1pt smaller size so they never clip at cell/page edges
+import re
+AR = re.compile(r'[\u0600-\u06FF]')
+if isinstance(ws['A1'].value, str):
+    ws['A1'].value = ws['A1'].value.strip()
+    aa = copy.copy(ws['A1'].alignment); aa.horizontal = 'right'; ws['A1'].alignment = aa
+for row in ws.iter_rows(min_row=1, max_row=TAIL_LAST + k, max_col=7):
+    for c in row:
+        if isinstance(c.value, str) and AR.search(c.value):
+            f = copy.copy(c.font); f.name = 'Noto Naskh Arabic'
+            if not c.alignment.wrap_text and f.sz and f.sz > 9: f.sz = f.sz - 1
+            c.font = f
+# tail labels in narrow column A: 10pt and trimmed, so wrapped lines never overflow the page edge
+for r in range(TOT, TAIL_LAST + k + 1):
+    c = ws[f'A{r}']
+    if isinstance(c.value, str) and AR.search(c.value):
+        c.value = c.value.strip()
+        f = copy.copy(c.font); f.name = 'Noto Naskh Arabic'; f.sz = 10; c.font = f
+from openpyxl.worksheet.properties import PageSetupProperties
+ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 
 x = os.path.join(out, 'pr.xlsx'); wb.save(x)
 prof = os.environ.get('LO_PROFILE') or tempfile.mkdtemp(prefix='lo')
