@@ -123,6 +123,7 @@ for j in range(3):
     _cb = copy.copy(ws[f'C{r}'].border); ws[f'C{r}'].border = Border(left=_cb.left, right=_t, top=_cb.top, bottom=_cb.bottom)
     ws[f'D{r}'].alignment = _A2(horizontal='center', vertical='center', readingOrder=2)
     ws[f'G{r}'].alignment = _A2(horizontal='center', vertical='center')
+    _gf = copy.copy(ws[f'G{r}'].font); _gf.b = True; _gf.sz = 14 if j == 2 else 12; ws[f'G{r}'].font = _gf
     ws[f'G{r}'].border = Border(left=_t, right=_m, top=_t, bottom=_t)
 if refs and refs[0] and all(not x for x in refs[1:]):
     for r in range(FIRST, last + 1):
@@ -133,6 +134,7 @@ _th = _S3(style='thin')
 for c in 'DEFG': ws[f'{c}3'].border = _B3(left=_th, right=_th, top=_th, bottom=_th)
 ws.merge_cells('D3:G3')
 ws['D3'].alignment = _A3(horizontal='right', vertical='center', wrap_text=True, readingOrder=2)
+ws['B5'].value = 'رقم البند في\nجداول الكميات'
 ws['B5'].alignment = _A3(horizontal='center', vertical='center', wrap_text=True)
 # Arabic typography: Arabic cells render in Sakkal Majalla (his Windows Arabic font, regular/bold as templated)
 import re
@@ -157,6 +159,11 @@ from openpyxl.worksheet.properties import PageSetupProperties
 ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 
+# 'Calibri Light' has no metric-compatible substitute on the server (falls back to wide DejaVu Sans Bold): use Calibri (Carlito) like the rest of the form
+for _row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=7):
+    for _c in _row:
+        if _c.font and _c.font.name == 'Calibri Light':
+            _f = copy.copy(_c.font); _f.name = 'Calibri'; _c.font = _f
 x = os.path.join(out, 'pr.xlsx'); wb.save(x)
 prof = os.environ.get('LO_PROFILE') or tempfile.mkdtemp(prefix='lo')
 subprocess.run(['soffice', f'-env:UserInstallation=file://{prof}', '--headless', '--convert-to', 'pdf', '--outdir', out, x],
