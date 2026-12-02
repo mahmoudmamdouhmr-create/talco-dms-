@@ -110,7 +110,7 @@ app.patch('/api/projects/:id', auth, need('admin', 'doc_controller'), wrap(async
   await q('UPDATE projects SET name=$1, client=$2, description=$3 WHERE id=$4', [String(name).trim(), client || null, description || null, +req.params.id]);
   await audit(req.user.id, 'project_edit', String(name)); res.json({ ok: true });
 }));
-app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id) docs
+app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id OR (f.parent_id IS NULL AND d.folder_id IN (SELECT id FROM folders c WHERE c.parent_id=f.id)) OR (f.parent_id IS NOT NULL AND d.folder_id=f.parent_id AND d.discipline=f.name)) docs
   FROM folders f WHERE project_id=$1 ORDER BY parent_id IS NOT NULL, sort, id`, [+req.params.id]))));
 app.post('/api/projects/:id/folders', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const { name, parent_id } = req.body; if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
@@ -136,12 +136,16 @@ const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(docu
   [docId, rev, s.orig, s.backend, s.key, s.size, s.mime, note || null, uid]);
 app.get('/api/documents', auth, wrap(async (req, res) => {
   const { project, folder, q: qs, type, status, response } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
-  if (project) add('d.project_id=?', +project); if (folder) add('d.folder_id=?', +folder);
+  if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); const n = '$' + a.length; w.push(`(d.folder_id=${n} OR d.folder_id IN (SELECT id FROM folders WHERE parent_id=${n}) OR EXISTS(SELECT 1 FROM folders sf WHERE sf.id=${n} AND sf.parent_id=d.folder_id AND sf.name=d.discipline))`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
   if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${qs}%`); const n = '$' + a.length; w.push(`(d.title ILIKE ${n} OR d.code ILIKE ${n} OR d.description ILIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND v.original_name ILIKE ${n}))`); }
   res.json(await q(`SELECT d.*, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
     FROM documents d JOIN projects p ON p.id=d.project_id LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
+}));
+app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
+  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; }
+  res.json(await q(`SELECT COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const { project_id, folder_id, type, title, discipline, description } = req.body; const resp = req.body.response || '';
