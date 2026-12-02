@@ -89,6 +89,7 @@ if any(m.min_col == 2 and m.min_row == FIRST and m.max_col == 2 for m in ws.merg
         ws[f'B{r}'].border = _Bd(left=_t, right=_t, top=_t if r == FIRST else None, bottom=_t if r == last else None)
 for _c in 'ACDEFG':
     _b = copy.copy(ws[f'{_c}{last}'].border); ws[f'{_c}{last}'].border = _Bd(left=_b.left, right=_b.right, top=_b.top, bottom=_t)
+ws['B6'].value = 'رقم البند في\nجداول الكميات'
 ws['B6'].alignment = _Al3(horizontal='center', vertical='center', wrap_text=True)
 ws.row_dimensions[6].height = max(ws.row_dimensions[6].height or 0, 38)
 # Arabic typography + fit (same as pr_fill.py)
@@ -103,6 +104,11 @@ for row in ws.iter_rows(min_row=1, max_row=TAIL_LAST + k, max_col=7):
 from openpyxl.worksheet.properties import PageSetupProperties
 ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
 ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+# 'Calibri Light' has no metric-compatible substitute on the server (falls back to wide DejaVu Sans Bold): use Calibri (Carlito) like the rest of the form
+for _row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=7):
+    for _c in _row:
+        if _c.font and _c.font.name == 'Calibri Light':
+            _f = copy.copy(_c.font); _f.name = 'Calibri'; _c.font = _f
 x = os.path.join(out, 'dn.xlsx'); wb.save(x)
 prof = os.environ.get('LO_PROFILE') or tempfile.mkdtemp(prefix='lo')
 subprocess.run(['soffice', f'-env:UserInstallation=file://{prof}', '--headless', '--convert-to', 'pdf', '--outdir', out, x], check=True, timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
