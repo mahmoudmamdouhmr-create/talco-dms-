@@ -1,0 +1,40 @@
+// Postgres everywhere: real Postgres (Supabase) when DATABASE_URL is set, embedded PGlite for local dev/tests.
+const fs = require('fs'), path = require('path');
+const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+fs.mkdirSync(path.join(DATA, 'files'), { recursive: true }); fs.mkdirSync(path.join(DATA, 'tmp'), { recursive: true });
+let run, tx, raw;
+if (process.env.DATABASE_URL) {
+  const { Pool } = require('pg');
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: { rejectUnauthorized: false }, max: 5 });
+  run = async (s, p) => (await pool.query(s, p)).rows;
+  tx = async fn => { const c = await pool.connect(); try { await c.query('BEGIN'); const r = await fn(async (s, p) => (await c.query(s, p)).rows); await c.query('COMMIT'); return r; } catch (e) { await c.query('ROLLBACK'); throw e; } finally { c.release(); } };
+  raw = s => pool.query(s);
+} else {
+  const { PGlite } = require('@electric-sql/pglite'); const lite = new PGlite(path.join(DATA, 'pg'));
+  run = async (s, p) => (await lite.query(s, p)).rows;
+  tx = fn => lite.transaction(t => fn(async (s, p) => (await t.query(s, p)).rows));
+  raw = s => lite.exec(s);
+}
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS users(id SERIAL PRIMARY KEY, username TEXT NOT NULL, full_name TEXT NOT NULL, password_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN('admin','doc_controller','engineer','viewer')), active INTEGER NOT NULL DEFAULT 1, created_at TIMESTAMPTZ DEFAULT now());
+CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower ON users(lower(username));
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), expires_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS projects(id SERIAL PRIMARY KEY, code TEXT UNIQUE NOT NULL, name TEXT NOT NULL, client TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS folders(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), parent_id INTEGER REFERENCES folders(id), name TEXT NOT NULL, sort INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS counters(project_id INTEGER, type TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(project_id,type));
+CREATE TABLE IF NOT EXISTS documents(id SERIAL PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), folder_id INTEGER REFERENCES folders(id),
+  code TEXT UNIQUE NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL, discipline TEXT, description TEXT, status TEXT NOT NULL DEFAULT 'draft',
+  current_rev INTEGER NOT NULL DEFAULT 0, reviewer_id INTEGER REFERENCES users(id), created_by INTEGER NOT NULL REFERENCES users(id),
+  created_at TIMESTAMPTZ DEFAULT now(), updated_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS versions(id SERIAL PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES documents(id), rev INTEGER NOT NULL,
+  original_name TEXT NOT NULL, backend TEXT NOT NULL DEFAULT 'local', storage_key TEXT NOT NULL, size BIGINT, mime TEXT, note TEXT,
+  uploaded_by INTEGER NOT NULL REFERENCES users(id), created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES documents(id), rev INTEGER,
+  reviewer_id INTEGER NOT NULL REFERENCES users(id), decision TEXT NOT NULL, comment TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), message TEXT NOT NULL, document_id INTEGER, read INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS audit(id SERIAL PRIMARY KEY, user_id INTEGER, action TEXT NOT NULL, detail TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE TABLE IF NOT EXISTS drive_accounts(id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, email TEXT, refresh_token TEXT NOT NULL, folder_id TEXT, created_at TIMESTAMPTZ DEFAULT now());
+CREATE INDEX IF NOT EXISTS idx_docs_proj ON documents(project_id, folder_id);`;
+const ready = raw(SCHEMA);
+module.exports = { q: async (s, p) => { await ready; return run(s, p); }, tx: async fn => { await ready; return tx(fn); }, DATA, ready };
