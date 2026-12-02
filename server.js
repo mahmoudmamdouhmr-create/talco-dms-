@@ -152,7 +152,7 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
 }));
 app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND (folder_id=$${a.length} OR folder_id IN (SELECT id FROM folders WHERE parent_id=$${a.length}))`; }
-  res.json(await q(`SELECT COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
+  res.json(await q(`SELECT type, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || '';
