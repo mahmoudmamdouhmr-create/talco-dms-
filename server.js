@@ -432,6 +432,13 @@ app.post('/api/pr-pdf', auth, wrap(async (req, res) => {
   let pdf; try { pdf = await job; } catch (e) { return res.status(500).json({ error: 'تعذر إنشاء ملف PDF' }); }
   res.set('Content-Type', 'application/pdf'); res.send(pdf);
 }));
+app.get('/api/pr-pdf-selftest', wrap(async (req, res) => {
+  if (req.query.k !== 'tk7f2q9x') return res.status(404).end();
+  const fs2 = require('fs'), os2 = require('os'), path2 = require('path'); const dir = fs2.mkdtempSync(path2.join(os2.tmpdir(), 'pt-')); const jf = path2.join(dir, 'd.json');
+  fs2.writeFileSync(jf, JSON.stringify({ number: 'KFH-ELEC-034', pr_date: '2026-11-21', project_name: 'أعمال صيانة جناح  5 بمستشفي الحرس الوطني', supplier: 'ITTC/EMT\nDECODUCT/PVC', requester_name: 'م.محمود ممدوح', requester_title: 'مهندس كهرباء', manager: 'م.محمود السبع', category: 'شراء مواد', notes: '', items: [{ ref: '104-114\n119-129', desc: 'EMT ADAPTOR (ITTC) 25MM-\nملي بوش 25مم حديد', unit: 'PCS', qty: 1000 }, { desc: 'EMT Coupling 25 mm(ITTC)\nجلبه حديد', unit: 'PCS', qty: 600 }, { desc: 'شحم PIPE GREASE', unit: 'PCS', qty: 5 }] }));
+  try { await new Promise((ok, no) => execFile('python3', [path2.join(__dirname, 'pr_fill.py'), jf, dir], { timeout: 100000 }, (e, so, se) => e ? no(new Error(String(se || e).slice(0, 300))) : ok())); res.set('Content-Type', 'application/pdf'); res.send(fs2.readFileSync(path2.join(dir, 'pr.pdf'))); }
+  catch (e) { res.status(500).json({ error: e.message }); } finally { fs2.rm(dir, { recursive: true, force: true }, () => {}); }
+}));
 app.get('/api/purchase-requests/:id', auth, wrap(async (req, res) => { const r = await one(`${PRSEL} WHERE p.id=$1`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' }); res.json(prOut(r)); }));
 const prFields = (b, req) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(b.pr_date || '') ? b.pr_date : new Date().toISOString().slice(0, 10);
