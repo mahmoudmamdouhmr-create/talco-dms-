@@ -74,4 +74,12 @@ async function get(v) {
   if (v.backend === 'supabase') return supaGet(v.storage_key);
   return fs.createReadStream(path.join(DATA, 'files', v.storage_key));
 }
-module.exports = { driveAccounts, put, get, backupToDrive, config: async () => ({ drive_accounts: (await driveAccounts()).length, supabase: !!SUPA }), GC, driveToken };
+async function remove(v) {
+  if (v.backend === 'drive') {
+    const key = v.storage_key, name = key.slice(0, key.indexOf(':')), id = key.slice(key.indexOf(':') + 1); const a = (await driveAccounts()).find(x => x.name === name); if (!a) throw new Error('حساب Drive غير مضبوط');
+    const r = await fetch('https://www.googleapis.com/drive/v3/files/' + id, { method: 'DELETE', headers: { Authorization: 'Bearer ' + await driveToken(a) } }); if (!r.ok && r.status !== 404) throw new Error('Drive delete failed ' + r.status); return;
+  }
+  if (v.backend === 'supabase') { const r = await fetch(`${process.env.SUPABASE_URL}/storage/v1/object/${BUCKET}/${v.storage_key}`, { method: 'DELETE', headers: sH }); if (!r.ok && r.status !== 404) throw new Error('Supabase delete failed ' + r.status); return; }
+  fs.rmSync(path.join(DATA, 'files', v.storage_key), { force: true });
+}
+module.exports = { driveAccounts, put, get, remove, backupToDrive, config: async () => ({ drive_accounts: (await driveAccounts()).length, supabase: !!SUPA }), GC, driveToken };
