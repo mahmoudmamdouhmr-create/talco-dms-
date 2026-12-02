@@ -5,6 +5,15 @@ const app = express();
 app.set('trust proxy', 1);
 app.get('/healthz', async (req, res) => { try { await q('SELECT 1'); res.send('ok'); } catch { res.status(500).send('db'); } });
 app.use(express.json()); app.use(cookieParser());
+// serve the app page pre-compressed (one gzip at boot), everything else static with etags
+const zlib = require('zlib'); const PAGE = fs.readFileSync(path.join(__dirname, 'public', 'index.html')); const PAGE_GZ = zlib.gzipSync(PAGE, { level: 9 });
+const PAGE_TAG = '"' + crypto.createHash('md5').update(PAGE).digest('hex') + '"';
+app.get(['/', '/index.html'], (req, res) => {
+  res.set({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache', ETag: PAGE_TAG, Vary: 'Accept-Encoding' });
+  if (req.headers['if-none-match'] === PAGE_TAG) return res.status(304).end();
+  if (/\bgzip\b/.test(req.headers['accept-encoding'] || '')) { res.set('Content-Encoding', 'gzip'); return res.send(PAGE_GZ); }
+  res.send(PAGE);
+});
 app.use(express.static(path.join(__dirname, 'public')));
 const one = async (s, p) => (await q(s, p))[0];
 
@@ -14,17 +23,20 @@ const verify = (pw, h) => { const [s, x] = h.split(':'); const y = crypto.scrypt
   return crypto.timingSafeEqual(Buffer.from(x, 'hex'), Buffer.from(y, 'hex')); };
 const audit = (uid, action, detail, qq = q) => qq('INSERT INTO audit(user_id,action,detail) VALUES($1,$2,$3)', [uid, action, detail || null]);
 const notify = (uid, message, docId) => q('INSERT INTO notifications(user_id,message,document_id) VALUES($1,$2,$3)', [uid, message, docId || null]);
-const TYPES = { DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', CON: 'عقد', RPT: 'تقرير', PHO: 'صورة', OTH: 'أخرى' };
+const TYPES = { SD: 'شوب دروينج (SD)', MS: 'اعتماد مواد (MS)', BA: 'اعتماد براند', IR: 'طلب فحص (IR)', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', CON: 'عقد', RPT: 'تقرير', PHO: 'صورة', OTH: 'أخرى' };
+const RESPONSES = ['', 'submitted', 'A', 'B', 'C', 'D']; // '' = not submitted, A approved, B approved with comments, C revise and resubmit, D rejected
 const DEFAULT_FOLDERS = ['01 المخططات', '02 الاعتمادات', '03 المراسلات', '04 العقود', '05 التقارير', '06 صور الموقع'];
 const DISCIPLINES = ['معماري', 'إنشائي', 'ميكانيكا', 'كهرباء', 'مدني', 'عام'];
 const CAN_UPLOAD = ['admin', 'doc_controller', 'engineer'];
 
+const SC = new Map(); // short in-memory session cache: saves a DB round trip on every request
 const auth = async (req, res, next) => {
   try {
     const t = req.cookies.sid; if (!t) return res.status(401).json({ error: 'سجل الدخول أولاً' });
+    const hit = SC.get(t); if (hit && hit.exp > Date.now()) { req.user = hit.u; return next(); }
     const u = await one(`SELECT u.id,u.username,u.full_name,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=$1 AND s.expires_at>$2 AND u.active=1`, [t, Date.now()]);
     if (!u) return res.status(401).json({ error: 'انتهت الجلسة' });
-    req.user = u; next();
+    SC.set(t, { u, exp: Date.now() + 20000 }); if (SC.size > 500) SC.clear(); req.user = u; next();
   } catch (e) { next(e); }
 };
 const need = (...roles) => (req, res, next) => roles.includes(req.user.role) ? next() : res.status(403).json({ error: 'لا تملك صلاحية لهذا الإجراء' });
@@ -53,8 +65,8 @@ app.post('/api/login', wrap(async (req, res) => {
   res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 864e5 });
   await audit(u.id, 'login'); res.json({ id: u.id, username: u.username, full_name: u.full_name, role: u.role });
 }));
-app.post('/api/logout', auth, wrap(async (req, res) => { await q('DELETE FROM sessions WHERE token=$1', [req.cookies.sid]); res.clearCookie('sid'); res.json({ ok: true }); }));
-app.get('/api/me', auth, (req, res) => res.json({ ...req.user, types: TYPES, disciplines: DISCIPLINES }));
+app.post('/api/logout', auth, wrap(async (req, res) => { SC.delete(req.cookies.sid); await q('DELETE FROM sessions WHERE token=$1', [req.cookies.sid]); res.clearCookie('sid'); res.json({ ok: true }); }));
+app.get('/api/me', auth, (req, res) => res.json({ ...req.user, types: TYPES, disciplines: DISCIPLINES, responses: RESPONSES }));
 app.post('/api/me/password', auth, wrap(async (req, res) => {
   const { old_password, new_password } = req.body; const u = await one('SELECT * FROM users WHERE id=$1', [req.user.id]);
   if (!verify(old_password || '', u.password_hash) || !new_password || new_password.length < 8) return res.status(400).json({ error: 'كلمة المرور غير صالحة' });
@@ -82,16 +94,21 @@ app.patch('/api/users/:id', auth, need('admin'), wrap(async (req, res) => {
 // ---------- projects & folders ----------
 app.get('/api/projects', auth, wrap(async (req, res) => res.json(await q('SELECT * FROM projects ORDER BY created_at DESC'))));
 app.post('/api/projects', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
-  const { code, name, client } = req.body;
+  const { code, name, client, description } = req.body;
   if (!/^[A-Z0-9]{2,6}$/.test(code || '') || !name) return res.status(400).json({ error: 'رمز المشروع: 2-6 حروف/أرقام إنجليزية كبيرة' });
   const id = await tx(async t => {
-    const pid = (await t('INSERT INTO projects(code,name,client) VALUES($1,$2,$3) RETURNING id', [code, name, client || null]))[0].id;
+    const pid = (await t('INSERT INTO projects(code,name,client,description) VALUES($1,$2,$3,$4) RETURNING id', [code, name, client || null, description || null]))[0].id;
     for (let i = 0; i < DEFAULT_FOLDERS.length; i++) {
       const fid = (await t('INSERT INTO folders(project_id,name,sort) VALUES($1,$2,$3) RETURNING id', [pid, DEFAULT_FOLDERS[i], i]))[0].id;
       if (i < 2) for (let j = 0; j < 5; j++) await t('INSERT INTO folders(project_id,parent_id,name,sort) VALUES($1,$2,$3,$4)', [pid, fid, DISCIPLINES[j], j]);
     } return pid;
   });
   await audit(req.user.id, 'project_create', code); res.json({ id });
+}));
+app.patch('/api/projects/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
+  const { name, client, description } = req.body; if (!name || !String(name).trim()) return res.status(400).json({ error: 'اسم المشروع مطلوب' });
+  await q('UPDATE projects SET name=$1, client=$2, description=$3 WHERE id=$4', [String(name).trim(), client || null, description || null, +req.params.id]);
+  await audit(req.user.id, 'project_edit', String(name)); res.json({ ok: true });
 }));
 app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id) docs
   FROM folders f WHERE project_id=$1 ORDER BY parent_id IS NOT NULL, sort, id`, [+req.params.id]))));
@@ -118,22 +135,23 @@ const stash = async f => {
 const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(document_id,rev,original_name,backend,storage_key,size,mime,note,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
   [docId, rev, s.orig, s.backend, s.key, s.size, s.mime, note || null, uid]);
 app.get('/api/documents', auth, wrap(async (req, res) => {
-  const { project, folder, q: qs, type, status } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
+  const { project, folder, q: qs, type, status, response } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
   if (project) add('d.project_id=?', +project); if (folder) add('d.folder_id=?', +folder);
-  if (type) add('d.type=?', type); if (status) add('d.status=?', status);
+  if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${qs}%`); const n = '$' + a.length; w.push(`(d.title ILIKE ${n} OR d.code ILIKE ${n} OR d.description ILIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND v.original_name ILIKE ${n}))`); }
   res.json(await q(`SELECT d.*, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
     FROM documents d JOIN projects p ON p.id=d.project_id LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
-  const { project_id, folder_id, type, title, discipline, description } = req.body;
+  const { project_id, folder_id, type, title, discipline, description } = req.body; const resp = req.body.response || '';
+  if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
   const s = await stash(req.file);
   const r = await tx(async t => {
     const code = await nextCode(t, +project_id, type);
-    const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by) VALUES($1,$2,$3,$4,$5,$6,$7,0,$8) RETURNING id',
-      [+project_id, folder_id ? +folder_id : null, code, type, title, discipline || null, description || null, req.user.id]))[0].id;
+    const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,0,$8,$9) RETURNING id',
+      [+project_id, folder_id ? +folder_id : null, code, type, title, discipline || null, description || null, req.user.id, resp]))[0].id;
     await addVersion(t, id, 0, req.user.id, s, 'الإصدار الأول'); return { id, code };
   });
   await audit(req.user.id, 'document_create', r.code); res.json(r);
@@ -145,6 +163,15 @@ app.get('/api/documents/:id', auth, wrap(async (req, res) => {
   d.versions = (await q('SELECT v.id,v.rev,v.original_name,v.size,v.note,v.created_at,v.backend,u.full_name uploader FROM versions v JOIN users u ON u.id=v.uploaded_by WHERE document_id=$1 ORDER BY rev DESC', [d.id])).map(v => ({ ...v, size: +v.size }));
   d.reviews = await q('SELECT r.*,u.full_name reviewer FROM reviews r JOIN users u ON u.id=r.reviewer_id WHERE document_id=$1 ORDER BY r.id DESC', [d.id]);
   res.json(d);
+}));
+app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res) => {
+  const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
+  const b = req.body; const resp = b.response === undefined ? d.response : b.response;
+  if (!RESPONSES.includes(resp)) return res.status(400).json({ error: 'حالة غير صالحة' });
+  const title = b.title === undefined ? d.title : String(b.title).trim(); if (!title) return res.status(400).json({ error: 'العنوان مطلوب' });
+  await q('UPDATE documents SET title=$1, discipline=$2, description=$3, response=$4, updated_at=now() WHERE id=$5',
+    [title, b.discipline === undefined ? d.discipline : (b.discipline || null), b.description === undefined ? d.description : (b.description || null), resp, d.id]);
+  await audit(req.user.id, 'document_edit', d.code + (resp !== d.response ? ' -> ' + (resp || 'none') : '')); res.json({ ok: true });
 }));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
