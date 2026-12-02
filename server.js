@@ -1,6 +1,6 @@
 const express = require('express'), cookieParser = require('cookie-parser'), multer = require('multer');
 const crypto = require('crypto'), path = require('path'), fs = require('fs');
-const { q, tx, DATA } = require('./db'); const storage = require('./storage');
+const { q, tx, DATA, ready } = require('./db'); const storage = require('./storage');
 const app = express();
 app.set('trust proxy', 1);
 app.get('/healthz', async (req, res) => { try { await q('SELECT 1'); res.send('ok'); } catch { res.status(500).send('db'); } });
@@ -16,12 +16,15 @@ app.get(['/', '/index.html'], (req, res) => {
 });
 app.use(express.static(path.join(__dirname, 'public')));
 const one = async (s, p) => (await q(s, p))[0];
+const DOCT = ['SD', 'MS', 'BA', 'MIR', 'WIR', 'SAMPLE'];
 const autoFolder = async (pid, type, disc) => {
-  const sec = ['SD', 'DWG'].includes(type) ? 0 : 1;
-  const top = await one('SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NULL ORDER BY sort, id OFFSET $2 LIMIT 1', [pid, sec]); if (!top) return null;
-  const sub = disc ? await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2 ORDER BY id LIMIT 1', [top.id, disc]) : null;
-  return (sub || top).id;
+  const t = type === 'DWG' ? 'SD' : type;
+  const key = DOCT.includes(t) ? 'T:' + t : ['RPT', 'CON', 'TND'].includes(t) ? t : 'other';
+  const node = await one('SELECT id FROM folders WHERE project_id=$1 AND key=$2 ORDER BY id LIMIT 1', [pid, key]); if (!node) return null;
+  const sub = disc ? await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2 ORDER BY id LIMIT 1', [node.id, disc]) : null;
+  return (sub || node).id;
 };
+const SUBTREE = n => `(WITH RECURSIVE s AS (SELECT id FROM folders WHERE id=${n} UNION ALL SELECT f.id FROM folders f JOIN s ON f.parent_id=s.id) SELECT id FROM s)`;
 
 // ---------- helpers ----------
 const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
@@ -29,10 +32,10 @@ const verify = (pw, h) => { const [s, x] = h.split(':'); const y = crypto.scrypt
   return crypto.timingSafeEqual(Buffer.from(x, 'hex'), Buffer.from(y, 'hex')); };
 const audit = (uid, action, detail, qq = q) => qq('INSERT INTO audit(user_id,action,detail) VALUES($1,$2,$3)', [uid, action, detail || null]);
 const notify = (uid, message, docId) => q('INSERT INTO notifications(user_id,message,document_id) VALUES($1,$2,$3)', [uid, message, docId || null]);
-const TYPES = { SD: 'شوب دروينج (SD)', MS: 'اعتماد مواد (MS)', BA: 'اعتماد براند', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', CON: 'عقد', RPT: 'تقرير', PHO: 'صورة', OTH: 'أخرى' };
+const TYPES = { SD: 'شوب دروينج (SD)', MS: 'ماتريال سبميتال (MS)', BA: 'اعتماد براند (BA)', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', RPT: 'تقرير', CON: 'عقد', TND: 'تندر', OTH: 'ملفات أخرى', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', PHO: 'صورة' };
+const ACTIVE = ['SD', 'MS', 'BA', 'MIR', 'WIR', 'SAMPLE', 'RPT', 'CON', 'TND', 'OTH'];
 const RESPONSES = ['', 'submitted', 'A', 'B', 'C', 'D']; // '' = not submitted, A approved, B approved with comments, C revise and resubmit, D rejected
-const DEFAULT_FOLDERS = ['01 المخططات', '02 الاعتمادات', '03 المراسلات', '04 العقود', '05 التقارير', '06 صور الموقع'];
-const DISCIPLINES = ['معماري', 'إنشائي', 'ميكانيكا', 'كهرباء', 'مدني', 'عام'];
+const DISCIPLINES = ['معماري', 'إنشائي', 'كهرباء', 'ميكانيكا', 'مدني', 'عام'];
 const DISC_EN = { Architectural: 'معماري', Structural: 'إنشائي', Mechanical: 'ميكانيكا', Electrical: 'كهرباء', Civil: 'مدني', General: 'عام' };
 const CAN_UPLOAD = ['admin', 'doc_controller', 'engineer'];
 
@@ -73,7 +76,7 @@ app.post('/api/login', wrap(async (req, res) => {
   await audit(u.id, 'login'); res.json({ id: u.id, username: u.username, full_name: u.full_name, role: u.role });
 }));
 app.post('/api/logout', auth, wrap(async (req, res) => { SC.delete(req.cookies.sid); await q('DELETE FROM sessions WHERE token=$1', [req.cookies.sid]); res.clearCookie('sid'); res.json({ ok: true }); }));
-app.get('/api/me', auth, (req, res) => res.json({ ...req.user, types: TYPES, disciplines: DISCIPLINES, responses: RESPONSES }));
+app.get('/api/me', auth, (req, res) => res.json({ ...req.user, types: TYPES, disciplines: DISCIPLINES, active: ACTIVE, responses: RESPONSES }));
 app.post('/api/me/password', auth, wrap(async (req, res) => {
   const { old_password, new_password } = req.body; const u = await one('SELECT * FROM users WHERE id=$1', [req.user.id]);
   if (!verify(old_password || '', u.password_hash) || !new_password || new_password.length < 8) return res.status(400).json({ error: 'كلمة المرور غير صالحة' });
@@ -98,6 +101,41 @@ app.patch('/api/users/:id', auth, need('admin'), wrap(async (req, res) => {
   await audit(req.user.id, 'user_update', String(id)); res.json({ ok: true });
 }));
 
+
+// ---------- folder structure: 01 المستندات (types > disciplines), 02 التقارير, 03 العقود, 04 التندر, 05 ملفات أخرى ----------
+const ensureStructure = async pid => {
+  const mk = async (parent, name, sort, key) => (await q('INSERT INTO folders(project_id,parent_id,name,sort,key) VALUES($1,$2,$3,$4,$5) RETURNING id', [pid, parent, name, sort, key]))[0].id;
+  const byKey = k => one('SELECT id FROM folders WHERE project_id=$1 AND key=$2 ORDER BY id LIMIT 1', [pid, k]);
+  const legacy = async like => one("SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NULL AND key IS NULL AND name LIKE $2 ORDER BY id LIMIT 1", [pid, like]);
+  const top = async (key, like, name, sort) => {
+    let f = await byKey(key); if (f) { await q('UPDATE folders SET name=$1, sort=$2 WHERE id=$3', [name, sort, f.id]); return f.id; }
+    f = await legacy(like); if (f) { await q('UPDATE folders SET name=$1, sort=$2, key=$3 WHERE id=$4', [name, sort, key, f.id]); return f.id; }
+    return mk(null, name, sort, key);
+  };
+  const oldDocs = await legacy('%المخططات%'), oldApp = await legacy('%الاعتمادات%'), oldCor = await legacy('%المراسلات%'), oldPho = await legacy('%صور الموقع%');
+  const hadDocs = await byKey('docs');
+  const docsTop = await top('docs', '%المخططات%', '01 المستندات', 0);
+  const rpt = await top('RPT', '%التقارير%', '02 التقارير', 1), con = await top('CON', '%العقود%', '03 العقود', 2), tnd = await top('TND', '__none__', '04 التندر', 3);
+  const other = await top('other', '%المراسلات%', '05 ملفات أخرى', 4);
+  for (let i = 0; i < DOCT.length; i++) {
+    let tf = await byKey('T:' + DOCT[i]); if (!tf) tf = { id: await mk(docsTop, TYPES[DOCT[i]], i, 'T:' + DOCT[i]) }; else await q('UPDATE folders SET name=$1, sort=$2 WHERE id=$3', [TYPES[DOCT[i]], i, tf.id]);
+    for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [tf.id, DISCIPLINES[j]]))) await mk(tf.id, DISCIPLINES[j], j, null);
+  }
+  for (const f of [rpt, con, tnd]) for (let j = 0; j < DISCIPLINES.length; j++) if (!(await one('SELECT id FROM folders WHERE parent_id=$1 AND name=$2', [f, DISCIPLINES[j]]))) await mk(f, DISCIPLINES[j], j, null);
+  if (!hadDocs) {
+    // move documents out of the legacy folders, then drop the empty legacy folders
+    const legacyIds = [oldApp && oldApp.id, oldPho && oldPho.id].filter(Boolean);
+    const inOld = await q(`SELECT d.id, d.type, d.discipline FROM documents d WHERE d.project_id=$1 AND d.folder_id IN (SELECT id FROM folders WHERE project_id=$1 AND key IS NULL AND (parent_id=$2 OR id=$2 OR parent_id=ANY($3::int[]) OR id=ANY($3::int[]) OR ($4::int IS NOT NULL AND (id=$4 OR parent_id=$4))))`, [pid, oldDocs ? oldDocs.id : 0, legacyIds, oldCor ? oldCor.id : null]);
+    for (const d of inOld) { const nf = await autoFolder(pid, d.type, d.discipline); if (nf) await q('UPDATE documents SET folder_id=$1 WHERE id=$2', [nf, d.id]); }
+    if (oldDocs) await q('DELETE FROM folders f WHERE f.parent_id=$1 AND f.key IS NULL AND f.name=ANY($2::text[]) AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.folder_id=f.id)', [docsTop, DISCIPLINES]);
+    for (const o of [oldApp, oldPho]) if (o) {
+      await q('DELETE FROM folders f WHERE f.parent_id=$1 AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.folder_id=f.id)', [o.id]);
+      await q('DELETE FROM folders f WHERE f.id=$1 AND NOT EXISTS(SELECT 1 FROM documents d WHERE d.folder_id=f.id OR d.folder_id IN (SELECT id FROM folders WHERE parent_id=f.id)) AND NOT EXISTS(SELECT 1 FROM folders c WHERE c.parent_id=f.id)', [o.id]);
+    }
+  }
+  return docsTop;
+};
+const migrateStructure = async () => { for (const p of await q('SELECT id FROM projects')) { try { await ensureStructure(p.id); } catch (e) { console.error('structure', p.id, e.message); } } };
 // ---------- projects & folders ----------
 app.get('/api/projects', auth, wrap(async (req, res) => res.json(await q('SELECT * FROM projects ORDER BY created_at DESC'))));
 app.post('/api/projects', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
@@ -105,20 +143,18 @@ app.post('/api/projects', auth, need('admin', 'doc_controller'), wrap(async (req
   if (!/^[A-Z0-9]{2,6}$/.test(code || '') || !name) return res.status(400).json({ error: 'رمز المشروع: 2-6 حروف/أرقام إنجليزية كبيرة' });
   const id = await tx(async t => {
     const pid = (await t('INSERT INTO projects(code,name,client,description) VALUES($1,$2,$3,$4) RETURNING id', [code, name, client || null, description || null]))[0].id;
-    for (let i = 0; i < DEFAULT_FOLDERS.length; i++) {
-      const fid = (await t('INSERT INTO folders(project_id,name,sort) VALUES($1,$2,$3) RETURNING id', [pid, DEFAULT_FOLDERS[i], i]))[0].id;
-      if (i < 2) for (let j = 0; j < 5; j++) await t('INSERT INTO folders(project_id,parent_id,name,sort) VALUES($1,$2,$3,$4)', [pid, fid, DISCIPLINES[j], j]);
-    } return pid;
+    return pid;
+
   });
-  await audit(req.user.id, 'project_create', code); res.json({ id });
+  await ensureStructure(id); await audit(req.user.id, 'project_create', code); res.json({ id });
 }));
 app.patch('/api/projects/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const { name, client, description } = req.body; if (!name || !String(name).trim()) return res.status(400).json({ error: 'اسم المشروع مطلوب' });
   await q('UPDATE projects SET name=$1, client=$2, description=$3 WHERE id=$4', [String(name).trim(), client || null, description || null, +req.params.id]);
   await audit(req.user.id, 'project_edit', String(name)); res.json({ ok: true });
 }));
-app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id OR (f.parent_id IS NULL AND d.folder_id IN (SELECT id FROM folders c WHERE c.parent_id=f.id)) OR (f.parent_id IS NOT NULL AND d.folder_id=f.parent_id AND d.discipline=f.name)) docs
-  FROM folders f WHERE project_id=$1 ORDER BY parent_id IS NOT NULL, sort, id`, [+req.params.id]))));
+app.get('/api/projects/:id/folders', auth, wrap(async (req, res) => res.json(await q(`SELECT f.*, (SELECT COUNT(*)::int FROM documents d WHERE d.folder_id=f.id) own FROM folders f WHERE project_id=$1 ORDER BY sort, id`, [+req.params.id]))));
+app.get('/api/projects/:id/auto-folder', auth, wrap(async (req, res) => res.json({ id: await autoFolder(+req.params.id, req.query.type, req.query.discipline) })));
 app.post('/api/projects/:id/folders', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const { name, parent_id } = req.body; if (!name) return res.status(400).json({ error: 'اسم المجلد مطلوب' });
   const r = await one('INSERT INTO folders(project_id,parent_id,name) VALUES($1,$2,$3) RETURNING id', [+req.params.id, parent_id || null, name]);
@@ -143,7 +179,7 @@ const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(docu
   [docId, rev, s.orig, s.backend, s.key, s.size, s.mime, note || null, uid]);
 app.get('/api/documents', auth, wrap(async (req, res) => {
   const { project, folder, q: qs, type, status, response } = req.query; const w = [], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
-  if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); const n = '$' + a.length; w.push(`(d.folder_id=${n} OR d.folder_id IN (SELECT id FROM folders WHERE parent_id=${n}) OR EXISTS(SELECT 1 FROM folders sf WHERE sf.id=${n} AND sf.parent_id=d.folder_id AND sf.name=d.discipline))`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
+  if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); w.push(`d.folder_id IN ${SUBTREE('$' + a.length)}`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
   if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${qs}%`); const n = '$' + a.length; w.push(`(d.title ILIKE ${n} OR d.code ILIKE ${n} OR d.description ILIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND v.original_name ILIKE ${n}))`); }
   res.json(await q(`SELECT d.*, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
@@ -151,8 +187,8 @@ app.get('/api/documents', auth, wrap(async (req, res) => {
     LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
 }));
 app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
-  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND (folder_id=$${a.length} OR folder_id IN (SELECT id FROM folders WHERE parent_id=$${a.length}))`; }
-  res.json(await q(`SELECT type, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
+  const a = [+req.params.id]; let w = 'project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND folder_id IN ${SUBTREE('$' + a.length)}`; }
+  res.json(await q(`SELECT type, COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2,3`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || '';
@@ -184,14 +220,14 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   const nd = b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null);
   const nt = b.type === undefined ? d.type : b.type; if (!TYPES[nt]) return res.status(400).json({ error: 'بيانات غير صالحة' });
   let fid = d.folder_id;
-  if (nd !== d.discipline || nt !== d.type) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name FROM folders f WHERE f.id=$1', [d.folder_id]); if (!cf || !cf.parent_id || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
+  if (nd !== d.discipline || nt !== d.type || b.move) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name, f.key FROM folders f WHERE f.id=$1', [d.folder_id]); if (b.move || !cf || cf.key || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
   let ncode = d.code;
   await tx(async t => {
     if (nt !== d.type) ncode = await nextCode(t, d.project_id, nt);
     await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, updated_at=now() WHERE id=$5',
       [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode]);
   });
-  await audit(req.user.id, 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
+  await audit(req.user.id, b.move ? 'document_move' : 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
 }));
 app.delete('/api/documents/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
@@ -277,5 +313,5 @@ app.get('/api/drive/callback', auth, need('admin'), wrap(async (req, res) => {
 }));
 
 const PORT = process.env.PORT || 3000;
-if (require.main === module) app.listen(PORT, () => console.log('Talco DMS on :' + PORT));
+if (require.main === module) ready.then(migrateStructure).catch(e => console.error('migrate', e.message)).then(() => app.listen(PORT, () => console.log('Talco DMS on :' + PORT)));
 module.exports = app;
