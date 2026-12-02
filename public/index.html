@@ -91,7 +91,8 @@ tr.r{cursor:pointer;transition:.12s}tr.r:hover{background:#faf8ff}tr:last-child 
 .lgr{display:grid;place-items:center;padding:30px}.lgr .card{width:min(400px,100%);padding:34px}.lgr h2{margin:0 0 4px;font-size:24px}
 @media(max-width:900px){.shell{grid-template-columns:1fr}.side{position:fixed;inset-block:0;inset-inline-start:0;width:270px;transform:translateX(100%);transition:.2s;z-index:60;height:100%}.side.open{transform:none}.menu{display:inline-flex}
 .docs,.grid2{grid-template-columns:1fr}.main{padding:0 14px 30px}.lg{grid-template-columns:1fr}.lgl{display:none}.hide-m{display:none}.tree{display:flex;overflow:auto;gap:6px}.tree h3{display:none}.tree a.sub{margin:0}}
-.av{flex:none!important;width:40px!important;height:40px!important;border-radius:50%!important}@media(min-width:760px){td{white-space:nowrap}td .ttl{white-space:normal}}.stat b{direction:ltr;unicode-bidi:plaintext}.card{overflow-x:auto}input[type=file]::file-selector-button{font-family:inherit;background:#f1ebfa;color:#5b2d9e;border:0;border-radius:8px;padding:6px 12px;margin-inline-end:10px;cursor:pointer}.dt{direction:ltr;unicode-bidi:isolate;white-space:nowrap;display:inline-block}.fpick{display:flex;align-items:center;gap:10px;margin-top:10px}.fpick span{color:var(--mut);font-size:13px}.langfix{position:fixed;top:16px;inset-inline-start:16px;z-index:50}th{text-align:start!important}</style></head><body><div id="app"></div>
+.av{flex:none!important;width:40px!important;height:40px!important;border-radius:50%!important}@media(min-width:760px){td{white-space:nowrap}td .ttl{white-space:normal}}.stat b{direction:ltr;unicode-bidi:plaintext}.card{overflow-x:auto}input[type=file]::file-selector-button{font-family:inherit;background:#f1ebfa;color:#5b2d9e;border:0;border-radius:8px;padding:6px 12px;margin-inline-end:10px;cursor:pointer}.dt{direction:ltr;unicode-bidi:isolate;white-space:nowrap;display:inline-block}.fpick{display:flex;align-items:center;gap:10px;margin-top:10px}.fpick span{color:var(--mut);font-size:13px}.langfix{position:fixed;top:16px;inset-inline-start:16px;z-index:50}th{text-align:start!important}.chev{display:inline-flex;padding:4px;margin-inline-end:-4px;transition:transform .15s}[dir=rtl] .chev{transform:rotate(180deg)}.chev.ex,[dir=rtl] .chev.ex{transform:rotate(90deg)}
+</style></head><body><div id="app"></div>
 <script>
 const $=s=>document.querySelector(s),app=$('#app');
 /* ---- i18n (ar default, en optional): UI strings translated at render time ---- */
@@ -128,7 +129,7 @@ const RS={'':'غير مقدم',submitted:'تم تقديمه',A:'A · معتمد'
 const ST={draft:'مسودة',under_review:'قيد المراجعة',approved:'معتمد',approved_with_comments:'معتمد بملاحظات',rejected:'مرفوض'};
 const RL={admin:'مدير النظام',doc_controller:'مسؤول المستندات',engineer:'مهندس',viewer:'مطالع'};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let SM=[],me,projects=[],folders=[],docs=[],users=[],notifs=[],S={project:null,disc:'',folder:null,q:'',type:'',status:'',view:'dash'};
+const OPEN=new Set();let SM=[],me,projects=[],folders=[],docs=[],users=[],notifs=[],S={project:null,disc:'',folder:null,q:'',type:'',status:'',view:'dash'};
 const iso=t=>`<span class="dt">${t}</span>`;const fmt=d=>d?iso(new Date(d).toLocaleDateString('en-GB')):'';
 const fmtT=d=>d?iso(new Date(d).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'})):'';
 const sz=n=>n>1e6?(n/1e6).toFixed(1)+' MB':Math.max(1,Math.round(n/1e3))+' KB';
@@ -193,7 +194,7 @@ function summaryCard(){const D=me.disciplines.concat(['']);const R=['','submitte
 function vDocs(){const v=$('#view');if(!S.project){v.innerHTML=noProj();return wireNp()}
  const top=folders.filter(f=>!f.parent_id);
  v.innerHTML=`<div class="docs"><aside class="card tree"><h3>المجلدات</h3><a data-f="" class="${!S.folder?'on':''}">${ic('doc')}<span>كل المستندات</span></a>
- ${top.map(f=>`<a data-f="${f.id}" class="${S.folder==f.id?'on':''}">${ic('folder')}<span>${esc(f.name)}</span><span class="n">${f.docs}</span></a>${folders.filter(s=>s.parent_id===f.id).map(s=>`<a class="sub ${S.folder==s.id?'on':''}" data-f="${s.id}"><span>${esc(s.name)}</span><span class="n">${s.docs}</span></a>`).join('')}`).join('')}
+ ${top.map(f=>{const kids=folders.filter(s=>s.parent_id===f.id);const ex=OPEN.has(f.id)||kids.some(s=>s.id==S.folder);return `<a data-f="${f.id}" class="${S.folder==f.id?'on':''}">${kids.length?`<span class="chev${ex?' ex':''}" data-x="${f.id}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></span>`:''}${ic('folder')}<span>${esc(f.name)}</span><span class="n">${f.docs}</span></a>${ex?kids.map(s=>`<a class="sub ${S.folder==s.id?'on':''}" data-f="${s.id}"><span>${esc(s.name)}</span><span class="n">${s.docs}</span></a>`).join(''):''}`}).join('')}
  ${can('admin','doc_controller')?`<a id="nf" style="color:var(--b);margin-top:8px">${ic('plus')}<span>مجلد جديد</span></a>`:''}</aside>
  <section class="card"><div class="tools"><div class="srch">${ic('search')}<input id="q" placeholder="ابحث بالعنوان أو الرقم أو اسم الملف" value="${esc(S.q)}"></div>
  <select id="ty"><option value="">كل الأنواع</option>${Object.entries(me.types).map(([k,t])=>`<option value="${k}" ${S.type==k?'selected':''}>${t}</option>`).join('')}</select>
@@ -202,7 +203,7 @@ function vDocs(){const v=$('#view');if(!S.project){v.innerHTML=noProj();return w
 ${summaryCard()}
  <div class="tc"><a data-t="" class="${!S.type?'on':''}">الكل</a>${['SD','MS','BA','IR','MIR','WIR','SAMPLE'].map(k=>`<a data-t="${k}" class="${S.type==k?'on':''}">${me.types[k]}</a>`).join('')}</div>
  ${docs.length?`<div style="overflow:auto"><table><tr><th>المستند</th><th class="hide-m">النوع والتخصص</th><th class="hide-m">الإصدار</th><th>الحالة</th><th class="hide-m">آخر تحديث</th></tr>${docs.map(row).join('')}</table></div>`:`<div class="empty">${ic('search')}<b>لا توجد نتائج</b>جرّب تغيير البحث أو الفلاتر</div>`}</section></div>`;
- document.querySelectorAll('[data-f]').forEach(e=>e.onclick=()=>{S.folder=e.dataset.f;S.disc='';load(true)});wireRows();document.querySelectorAll('[data-sd]').forEach(e=>e.onclick=()=>{S.disc=e.dataset.sd==='' ?'':e.dataset.sd;load(true)});
+ document.querySelectorAll('[data-f]').forEach(e=>e.onclick=()=>{S.folder=e.dataset.f;S.disc='';load(true)});document.querySelectorAll('[data-x]').forEach(e=>e.onclick=ev=>{ev.stopPropagation();const id=+e.dataset.x;if(folders.some(s=>s.parent_id===id&&s.id==S.folder))return;OPEN.has(id)?OPEN.delete(id):OPEN.add(id);vDocs()});wireRows();document.querySelectorAll('[data-sd]').forEach(e=>e.onclick=()=>{S.disc=e.dataset.sd==='' ?'':e.dataset.sd;load(true)});
  let t;$('#q').oninput=e=>{clearTimeout(t);t=setTimeout(()=>{S.q=e.target.value;load(true).then(()=>{const q=$('#q');q.focus();q.setSelectionRange(99,99)})},350)};
  $('#ty').onchange=e=>{S.type=e.target.value;load(true)};document.querySelectorAll('[data-t]').forEach(a=>a.onclick=()=>{S.type=a.dataset.t;load(true)});$('#st').onchange=e=>{S.status=e.target.value;load(true)};
  $('#up')&&($('#up').onclick=upDoc);$('#nf')&&($('#nf').onclick=newFolder)}
