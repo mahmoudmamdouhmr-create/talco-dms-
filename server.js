@@ -27,6 +27,7 @@ const TYPES = { SD: 'شوب دروينج (SD)', MS: 'اعتماد مواد (MS)'
 const RESPONSES = ['', 'submitted', 'A', 'B', 'C', 'D']; // '' = not submitted, A approved, B approved with comments, C revise and resubmit, D rejected
 const DEFAULT_FOLDERS = ['01 المخططات', '02 الاعتمادات', '03 المراسلات', '04 العقود', '05 التقارير', '06 صور الموقع'];
 const DISCIPLINES = ['معماري', 'إنشائي', 'ميكانيكا', 'كهرباء', 'مدني', 'عام'];
+const DISC_EN = { Architectural: 'معماري', Structural: 'إنشائي', Mechanical: 'ميكانيكا', Electrical: 'كهرباء', Civil: 'مدني', General: 'عام' };
 const CAN_UPLOAD = ['admin', 'doc_controller', 'engineer'];
 
 const SC = new Map(); // short in-memory session cache: saves a DB round trip on every request
@@ -148,7 +149,7 @@ app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
-  const { project_id, folder_id, type, title, discipline, description } = req.body; const resp = req.body.response || '';
+  const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || '';
   if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
   const s = await stash(req.file);
@@ -174,7 +175,7 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   if (!RESPONSES.includes(resp)) return res.status(400).json({ error: 'حالة غير صالحة' });
   const title = b.title === undefined ? d.title : String(b.title).trim(); if (!title) return res.status(400).json({ error: 'العنوان مطلوب' });
   await q('UPDATE documents SET title=$1, discipline=$2, description=$3, response=$4, updated_at=now() WHERE id=$5',
-    [title, b.discipline === undefined ? d.discipline : (b.discipline || null), b.description === undefined ? d.description : (b.description || null), resp, d.id]);
+    [title, b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null), b.description === undefined ? d.description : (b.description || null), resp, d.id]);
   await audit(req.user.id, 'document_edit', d.code + (resp !== d.response ? ' -> ' + (resp || 'none') : '')); res.json({ ok: true });
 }));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
