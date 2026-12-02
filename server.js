@@ -182,11 +182,16 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   if (!RESPONSES.includes(resp)) return res.status(400).json({ error: 'حالة غير صالحة' });
   const title = b.title === undefined ? d.title : String(b.title).trim(); if (!title) return res.status(400).json({ error: 'العنوان مطلوب' });
   const nd = b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null);
+  const nt = b.type === undefined ? d.type : b.type; if (!TYPES[nt]) return res.status(400).json({ error: 'بيانات غير صالحة' });
   let fid = d.folder_id;
-  if (nd !== d.discipline) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name FROM folders f WHERE f.id=$1', [d.folder_id]); if (!cf || !cf.parent_id || cf.name === d.discipline) fid = await autoFolder(d.project_id, d.type, nd); }
-  await q('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, updated_at=now() WHERE id=$5',
-    [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid]);
-  await audit(req.user.id, 'document_edit', d.code + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true });
+  if (nd !== d.discipline || nt !== d.type) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name FROM folders f WHERE f.id=$1', [d.folder_id]); if (!cf || !cf.parent_id || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
+  let ncode = d.code;
+  await tx(async t => {
+    if (nt !== d.type) ncode = await nextCode(t, d.project_id, nt);
+    await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, updated_at=now() WHERE id=$5',
+      [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode]);
+  });
+  await audit(req.user.id, 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
 }));
 app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
