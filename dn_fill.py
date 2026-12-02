@@ -83,8 +83,8 @@ AR = re.compile(r'[\u0600-\u06FF]')
 for row in ws.iter_rows(min_row=1, max_row=TAIL_LAST + k, max_col=7):
     for c in row:
         if isinstance(c.value, str) and AR.search(c.value):
-            f = copy.copy(c.font); f.name = 'Noto Naskh Arabic'
-            if not c.alignment.wrap_text and f.sz and f.sz > 9: f.sz = f.sz - 1
+            f = copy.copy(c.font); f.name = 'Sakkal Majalla'
+            if f.sz and f.sz <= 13: f.sz = f.sz + 2
             c.font = f
 from openpyxl.worksheet.properties import PageSetupProperties
 ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
