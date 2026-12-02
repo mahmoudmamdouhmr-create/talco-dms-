@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS reviews(id SERIAL PRIMARY KEY, document_id INTEGER NO
 CREATE TABLE IF NOT EXISTS notifications(id SERIAL PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), message TEXT NOT NULL, document_id INTEGER, read INTEGER DEFAULT 0, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS audit(id SERIAL PRIMARY KEY, user_id INTEGER, action TEXT NOT NULL, detail TEXT, created_at TIMESTAMPTZ DEFAULT now());
 CREATE TABLE IF NOT EXISTS drive_accounts(id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL, email TEXT, refresh_token TEXT NOT NULL, folder_id TEXT, created_at TIMESTAMPTZ DEFAULT now());
-CREATE INDEX IF NOT EXISTS idx_docs_proj ON documents(project_id, folder_id);`;
+CREATE INDEX IF NOT EXISTS idx_docs_proj ON documents(project_id, folder_id);
+CREATE INDEX IF NOT EXISTS idx_versions_doc ON versions(document_id);
+CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_doc ON reviews(document_id);
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS response TEXT NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS description TEXT;`;
 const ready = raw(SCHEMA);
 module.exports = { q: async (s, p) => { await ready; return run(s, p); }, tx: async fn => { await ready; return tx(fn); }, DATA, ready };
