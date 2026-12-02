@@ -59,8 +59,13 @@ for i in range(n):
         ws[f'F{r}'] = money(p); any_price = True
         if q is not None: ws[f'G{r}'] = round(money(q) * money(p), 2); ws[f'G{r}'].number_format = '#,##0.00'
         ws[f'F{r}'].number_format = '#,##0.00'
-    nl = max(lines(it.get('desc'), 40), lines(it.get('ref') if len(items) > 0 and False else '', 12))
-    ws.row_dimensions[r].height = max(28.8, 15.5 * nl + 6)
+    nl = lines(it.get('desc'), 34)
+    ws.row_dimensions[r].height = max(30, 17 * nl + 9)
+    from openpyxl.styles import Alignment as _Al
+    for _c in cols:
+        _a = copy.copy(ws[f'{_c}{r}'].alignment); _a.vertical = 'center'
+        if _c == 'C': _a.wrap_text = True; _a.indent = 1
+        ws[f'{_c}{r}'].alignment = _a
 
 # quantity-schedule references: one merged cell when only the first item has a ref (as in the template), else per row
 refs = [it.get('ref') or '' for it in items]
@@ -102,6 +107,33 @@ a = copy.copy(ws[f'B{notes}'].alignment); a.wrap_text = True; a.vertical = 'cent
 ws.row_dimensions[notes].height = max(19.8, 15.5 * lines('\n'.join(nt), 70) + 6)
 ws.row_dimensions[sup].height = max(31.2, 15.5 * lines(data.get('supplier'), 28) + 6)
 
+# border alignment: totals labels merged across D:F with a clean box, BOQ ref column boxed on its merged span
+from openpyxl.styles import Border, Side, Alignment as _A2
+_t = Side(style='thin'); _m = Side(style='medium')
+for j in range(3):
+    r = TOT + j
+    lab = ws[f'F{r}'].value
+    for c in 'DEF':
+        ws[f'{c}{r}'].value = None
+        ws[f'{c}{r}'].border = Border(left=_t, right=_t, top=_t, bottom=_t)
+    ws[f'D{r}'] = lab.strip() if isinstance(lab, str) else lab
+    ws.merge_cells(f'D{r}:F{r}')
+    from openpyxl.styles import Font as _Fn
+    ws[f'D{r}'].font = _Fn(name='Sakkal Majalla', sz=14, b=True); ws.row_dimensions[r].height = 28
+    _cb = copy.copy(ws[f'C{r}'].border); ws[f'C{r}'].border = Border(left=_cb.left, right=_t, top=_cb.top, bottom=_cb.bottom)
+    ws[f'D{r}'].alignment = _A2(horizontal='center', vertical='center', readingOrder=2)
+    ws[f'G{r}'].alignment = _A2(horizontal='center', vertical='center')
+    ws[f'G{r}'].border = Border(left=_t, right=_m, top=_t, bottom=_t)
+if refs and refs[0] and all(not x for x in refs[1:]):
+    for r in range(FIRST, last + 1):
+        ws[f'B{r}'].border = Border(left=_t, right=_t, top=_t if r == FIRST else None, bottom=_t if r == last else None)
+# header: project name in one merged cell (no grid lines through the text); BOQ header centered
+from openpyxl.styles import Border as _B3, Side as _S3, Alignment as _A3
+_th = _S3(style='thin')
+for c in 'DEFG': ws[f'{c}3'].border = _B3(left=_th, right=_th, top=_th, bottom=_th)
+ws.merge_cells('D3:G3')
+ws['D3'].alignment = _A3(horizontal='right', vertical='center', wrap_text=True, readingOrder=2)
+ws['B5'].alignment = _A3(horizontal='center', vertical='center', wrap_text=True)
 # Arabic typography: Arabic cells render in Sakkal Majalla (his Windows Arabic font, regular/bold as templated)
 import re
 AR = re.compile(r'[\u0600-\u06FF]')
