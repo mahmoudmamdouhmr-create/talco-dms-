@@ -103,9 +103,7 @@ app.patch('/api/users/:id', auth, need('admin'), wrap(async (req, res) => {
 
 
 // ---------- folder structure: 01 المستندات (types > disciplines), 02 التقارير, 03 العقود, 04 التندر, 05 ملفات أخرى ----------
-const DEF_SYSTEMS = ['تكييف', 'كهرباء', 'سباكة', 'حريق', 'إنشائي', 'معماري'];
 const ensureStructure = async pid => {
-  if (!(await one('SELECT id FROM systems WHERE project_id=$1 LIMIT 1', [pid]))) for (let i = 0; i < DEF_SYSTEMS.length; i++) await q('INSERT INTO systems(project_id,name,sort) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [pid, DEF_SYSTEMS[i], i]);
   const mk = async (parent, name, sort, key) => (await q('INSERT INTO folders(project_id,parent_id,name,sort,key) VALUES($1,$2,$3,$4,$5) RETURNING id', [pid, parent, name, sort, key]))[0].id;
   const byKey = k => one('SELECT id FROM folders WHERE project_id=$1 AND key=$2 ORDER BY id LIMIT 1', [pid, k]);
   const legacy = async like => one("SELECT id FROM folders WHERE project_id=$1 AND parent_id IS NULL AND key IS NULL AND name LIKE $2 ORDER BY id LIMIT 1", [pid, like]);
@@ -182,13 +180,7 @@ app.delete('/api/folders/:id', auth, need('admin', 'doc_controller'), wrap(async
 }));
 
 
-app.get('/api/projects/:id/systems', auth, wrap(async (req, res) => res.json((await q('SELECT name FROM systems WHERE project_id=$1 ORDER BY sort, id', [+req.params.id])).map(r => r.name))));
-app.post('/api/projects/:id/systems', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
-  const pid = +req.params.id; const name = String(req.body.name || '').trim().slice(0, 40); if (!name) return res.status(400).json({ error: 'الاسم مطلوب' });
-  if (!(await one('SELECT id FROM projects WHERE id=$1', [pid]))) return res.status(404).json({ error: 'مشروع غير موجود' });
-  const mx = await one('SELECT COALESCE(MAX(sort),0)+1 m FROM systems WHERE project_id=$1', [pid]);
-  await q('INSERT INTO systems(project_id,name,sort) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [pid, name, mx.m]); await audit(req.user.id, 'system_add', name); res.json({ name });
-}));
+app.get('/api/projects/:id/systems', auth, wrap(async (req, res) => res.json((await q("SELECT system FROM documents WHERE project_id=$1 AND deleted_at IS NULL AND COALESCE(system,'')<>'' GROUP BY system ORDER BY COUNT(*) DESC, system LIMIT 200", [+req.params.id])).map(r => r.system))));
 app.get('/api/projects/:id/locations', auth, wrap(async (req, res) => res.json((await q("SELECT location FROM documents WHERE project_id=$1 AND deleted_at IS NULL AND COALESCE(location,'')<>'' GROUP BY location ORDER BY COUNT(*) DESC, location LIMIT 200", [+req.params.id])).map(r => r.location))));
 // ---------- documents ----------
 const upload = multer({ dest: path.join(DATA, 'tmp'), limits: { fileSize: 200 * 1024 * 1024 } });
@@ -209,11 +201,15 @@ const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(docu
 app.get('/api/documents', auth, wrap(async (req, res) => {
   const { project, folder, q: qs, type, status, response } = req.query; const w = ['d.deleted_at IS NULL'], a = []; const add = (c, v) => { a.push(v); w.push(c.replace('?', '$' + a.length)); };
   if (project) add('d.project_id=?', +project); if (folder) { a.push(+folder); w.push(`d.folder_id IN ${SUBTREE('$' + a.length)}`); } if (req.query.discipline) add('d.discipline=?', req.query.discipline);
-  if (req.query.system) add('d.system=?', req.query.system); if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
+  if (req.query.system) add('d.system=?', req.query.system); if (req.query.location) add('d.location=?', req.query.location);
+  const DCOL = { submitted: 'd.submitted_at', approval: 'd.approval_at', rejection: 'd.rejection_at', uploaded: '(SELECT MAX(created_at)::date FROM versions WHERE document_id=d.id)' };
+  if (DCOL[req.query.df]) { for (const [k, op] of [['from', '>='], ['to', '<=']]) { const v = req.query[k]; if (/^\d{4}-\d{2}-\d{2}$/.test(v || '')) { a.push(v); w.push(`${DCOL[req.query.df]} ${op} $${a.length}::date`); } } }
+  const SORTS = { updated: 'd.updated_at', title: 'd.title', code: 'd.code', uploaded: DCOL.uploaded, submitted: 'd.submitted_at', approval: 'd.approval_at', rejection: 'd.rejection_at' };
+  const ord = `${SORTS[req.query.sort] || 'd.updated_at'} ${req.query.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, d.id DESC`; if (type) add('d.type=?', type); if (status) add('d.status=?', status); if (response) add('d.response=?', response === 'none' ? '' : response);
   if (qs) { a.push(`%${String(qs).replace(/[\\%_]/g, c => '\\' + c)}%`); const n = 'ar_norm($' + a.length + ')'; w.push(`(ar_norm(d.title) LIKE ${n} OR ar_norm(d.code) LIKE ${n} OR ar_norm(d.description) LIKE ${n} OR ar_norm(d.location) LIKE ${n} OR ar_norm(d.system) LIKE ${n} OR EXISTS(SELECT 1 FROM versions v WHERE v.document_id=d.id AND ar_norm(v.original_name) LIKE ${n}))`); }
   res.json(await q(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, to_char(d.approval_at,'YYYY-MM-DD') approval_at, to_char(d.rejection_at,'YYYY-MM-DD') rejection_at, (SELECT to_char(MAX(created_at),'YYYY-MM-DD') FROM versions WHERE document_id=d.id) uploaded_at, p.code project_code, f.name folder_name, u.full_name creator, r.full_name reviewer_name
     FROM documents d JOIN projects p ON p.id=d.project_id LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by
-    LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY d.updated_at DESC, d.id DESC LIMIT 500`, a));
+    LEFT JOIN users r ON r.id=d.reviewer_id ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY ${ord} LIMIT 500`, a));
 }));
 app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   const a = [+req.params.id]; let w = 'deleted_at IS NULL AND project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND folder_id IN ${SUBTREE('$' + a.length)}`; }
