@@ -210,18 +210,19 @@ app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   res.json(await q(`SELECT type, COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2,3`, a));
 }));
 app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
-  const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || '';
+  const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || ''; const rev0 = req.body.rev === undefined || req.body.rev === '' ? 0 : +req.body.rev;
+  if (!Number.isInteger(rev0) || rev0 < 0 || rev0 > 99) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'رقم الـ Rev غير صالح (0 إلى 99)' }); }
   if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
   const s = await stash(req.file);
   const af = folder_id ? +folder_id : await autoFolder(+project_id, type, discipline);
   const r = await tx(async t => {
     const code = await nextCode(t, +project_id, type);
-    const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,0,$8,$9) RETURNING id',
-      [+project_id, af, code, type, title, discipline || null, description || null, req.user.id, resp]))[0].id;
-    await addVersion(t, id, 0, req.user.id, s, 'الإصدار الأول'); return { id, code };
+    const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,$10,$8,$9) RETURNING id',
+      [+project_id, af, code, type, title, discipline || null, description || null, req.user.id, resp, rev0]))[0].id;
+    await addVersion(t, id, rev0, req.user.id, s, 'الإصدار الأول'); return { id, code };
   });
-  await audit(req.user.id, 'document_create', r.code); res.json(r);
+  await audit(req.user.id, 'document_create', r.code + ' rev ' + rev0); res.json(r);
 }));
 app.get('/api/documents/:id', auth, wrap(async (req, res) => {
   const d = await one(`SELECT d.*, p.code project_code, f.name folder_name, u.full_name creator FROM documents d JOIN projects p ON p.id=d.project_id
@@ -238,16 +239,18 @@ app.patch('/api/documents/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res)
   const title = b.title === undefined ? d.title : String(b.title).trim(); if (!title) return res.status(400).json({ error: 'العنوان مطلوب' });
   const nd = b.discipline === undefined ? d.discipline : ((DISC_EN[b.discipline] || b.discipline) || null);
   const nt = b.type === undefined ? d.type : b.type; if (!TYPES[nt]) return res.status(400).json({ error: 'بيانات غير صالحة' });
+  let nrev = d.current_rev; if (b.rev !== undefined && b.rev !== '') { nrev = +b.rev; if (!Number.isInteger(nrev) || nrev < 0 || nrev > 99) return res.status(400).json({ error: 'رقم الـ Rev غير صالح (0 إلى 99)' }); }
   let fid = d.folder_id;
   if (nd !== d.discipline || nt !== d.type || b.move) { const cf = d.folder_id && await one('SELECT f.parent_id, f.name, f.key FROM folders f WHERE f.id=$1', [d.folder_id]); if (b.move || !cf || cf.key || cf.name === d.discipline) fid = await autoFolder(d.project_id, nt, nd); }
   if (b.folder_id) { const tf = await one('SELECT id FROM folders WHERE id=$1 AND project_id=$2', [+b.folder_id, d.project_id]); if (!tf) return res.status(400).json({ error: 'المجلد غير موجود' }); fid = tf.id; }
   let ncode = d.code;
   await tx(async t => {
     if (nt !== d.type) ncode = await nextCode(t, d.project_id, nt);
-    await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, updated_at=now() WHERE id=$5',
-      [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode]);
+    await t('UPDATE documents SET title=$1, discipline=$2, folder_id=$6, description=$3, response=$4, type=$7, code=$8, current_rev=$9, updated_at=now() WHERE id=$5',
+      [title, nd, b.description === undefined ? d.description : (b.description || null), resp, d.id, fid, nt, ncode, nrev]);
+    if (nrev !== d.current_rev) await t('UPDATE versions SET rev=$1 WHERE id=(SELECT id FROM versions WHERE document_id=$2 ORDER BY id DESC LIMIT 1)', [nrev, d.id]);
   });
-  await audit(req.user.id, b.move ? 'document_move' : 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
+  await audit(req.user.id, b.move ? 'document_move' : 'document_edit', d.code + (nt !== d.type ? ' type ' + d.type + ' -> ' + nt + ' number ' + d.code + ' -> ' + ncode : '') + (resp !== d.response ? ' -> ' + (resp || 'none') : '') + (nrev !== d.current_rev ? ' rev ' + d.current_rev + ' -> ' + nrev : '') + (nd !== d.discipline ? ' discipline ' + (d.discipline || '-') + ' -> ' + (nd || '-') : '')); res.json({ ok: true, code: ncode });
 }));
 app.delete('/api/documents/:id', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d) return res.status(404).json({ error: 'غير موجود' });
