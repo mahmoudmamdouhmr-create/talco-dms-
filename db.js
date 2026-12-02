@@ -39,6 +39,7 @@ CREATE INDEX IF NOT EXISTS idx_docs_proj ON documents(project_id, folder_id);
 CREATE INDEX IF NOT EXISTS idx_versions_doc ON versions(document_id);
 CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_doc ON reviews(document_id);
+CREATE OR REPLACE FUNCTION ar_norm(t text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT regexp_replace(translate(lower(coalesce(t,'')), 'أإآٱةى٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹', 'ااااهي01234567890123456789'), '[\u064B-\u0652\u0640\u0670]', '', 'g') $$;
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS response TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS description TEXT;
 ALTER TABLE folders ADD COLUMN IF NOT EXISTS key TEXT;
