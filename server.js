@@ -736,5 +736,5 @@ app.get('/api/drive/callback', auth, need('admin'), wrap(async (req, res) => {
 }));
 
 const PORT = process.env.PORT || 3000;
-if (require.main === module) ready.then(migrateStructure).catch(e => console.error('migrate', e.message)).then(() => app.listen(PORT, () => console.log('Talco DMS on :' + PORT)));
+if (require.main === module) ready.then(migrateStructure).catch(e => console.error('migrate', e.message)).then(() => app.listen(PORT, () => { console.log('Talco DMS on :' + PORT); setTimeout(() => { const t0 = Date.now(); renderPrPdf(cleanPrData({ number: 'warmup', items: [{ ref: '1', desc: 'warmup', unit: 'pc', qty: 1, price: 1 }] })).then(() => console.log('pdf warm-up ms', Date.now() - t0)).catch(e => console.error('pdf warm-up failed', e.message)); }, 3000); }));
 module.exports = app;
