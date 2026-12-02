@@ -29,7 +29,7 @@ const verify = (pw, h) => { const [s, x] = h.split(':'); const y = crypto.scrypt
   return crypto.timingSafeEqual(Buffer.from(x, 'hex'), Buffer.from(y, 'hex')); };
 const audit = (uid, action, detail, qq = q) => qq('INSERT INTO audit(user_id,action,detail) VALUES($1,$2,$3)', [uid, action, detail || null]);
 const notify = (uid, message, docId) => q('INSERT INTO notifications(user_id,message,document_id) VALUES($1,$2,$3)', [uid, message, docId || null]);
-const TYPES = { SD: 'شوب دروينج (SD)', MS: 'اعتماد مواد (MS)', BA: 'اعتماد براند', IR: 'طلب فحص (IR)', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', CON: 'عقد', RPT: 'تقرير', PHO: 'صورة', OTH: 'أخرى' };
+const TYPES = { SD: 'شوب دروينج (SD)', MS: 'اعتماد مواد (MS)', BA: 'اعتماد براند', MIR: 'طلب فحص مواد (MIR)', WIR: 'طلب فحص أعمال (WIR)', SAMPLE: 'عينة (SAMPLE)', DWG: 'مخطط', SUB: 'اعتماد', COR: 'مراسلة', CON: 'عقد', RPT: 'تقرير', PHO: 'صورة', OTH: 'أخرى' };
 const RESPONSES = ['', 'submitted', 'A', 'B', 'C', 'D']; // '' = not submitted, A approved, B approved with comments, C revise and resubmit, D rejected
 const DEFAULT_FOLDERS = ['01 المخططات', '02 الاعتمادات', '03 المراسلات', '04 العقود', '05 التقارير', '06 صور الموقع'];
 const DISCIPLINES = ['معماري', 'إنشائي', 'ميكانيكا', 'كهرباء', 'مدني', 'عام'];
