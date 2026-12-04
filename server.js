@@ -196,13 +196,21 @@ const nextCode = async (t, pid, type) => {
   const n = (await t(`INSERT INTO counters(project_id,type,n) VALUES($1,$2,1) ON CONFLICT(project_id,type) DO UPDATE SET n=counters.n+1 RETURNING n`, [pid, type]))[0].n;
   return `TAL-${p.code}-${type}-${String(n).padStart(4, '0')}`;
 };
-const supaUsed = async () => +(await one("SELECT COALESCE(SUM(size),0)::bigint b FROM versions WHERE backend='supabase'")).b;
+const supaUsed = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(src_size),0) FROM versions WHERE src_backend='supabase') b")).b;
 // store the uploaded file in the cloud, then return the version row values
 const stash = async f => {
   const orig = Buffer.from(f.originalname, 'latin1').toString('utf8');
   const r = await storage.put({ path: f.path, name: orig, size: f.size, mime: f.mimetype }, await supaUsed());
   return { orig, ...r, size: f.size, mime: f.mimetype };
 };
+const SRC_EXT = /\.(dwg|dxf|dwf|zip)$/i;
+const withSrc = (req, res, next) => upload.fields([{ name: 'file', maxCount: 1 }, { name: 'source', maxCount: 1 }])(req, res, err => {
+  if (err) return next(err);
+  req.file = (req.files && req.files.file || [])[0]; req.src = (req.files && req.files.source || [])[0];
+  if (req.src && !SRC_EXT.test(Buffer.from(req.src.originalname, 'latin1').toString('utf8'))) { [req.file, req.src].forEach(f => f && fs.unlink(f.path, () => {})); return res.status(400).json({ error: 'ملف الأوتوكاد يجب أن يكون DWG أو DXF أو DWF أو ZIP' }); }
+  next();
+});
+const putSrc = (t, docId, rev, s) => t('UPDATE versions SET src_name=$3, src_backend=$4, src_key=$5, src_size=$6, src_mime=$7 WHERE document_id=$1 AND rev=$2', [docId, rev, s.orig, s.backend, s.key, s.size, s.mime]);
 const addVersion = (t, docId, rev, uid, s, note) => t('INSERT INTO versions(document_id,rev,original_name,backend,storage_key,size,mime,note,uploaded_by) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)',
   [docId, rev, s.orig, s.backend, s.key, s.size, s.mime, note || null, uid]);
 app.get('/api/documents', auth, wrap(async (req, res) => {
@@ -222,18 +230,18 @@ app.get('/api/projects/:id/summary', auth, wrap(async (req, res) => {
   const a = [+req.params.id]; let w = 'deleted_at IS NULL AND project_id=$1'; if (req.query.type) { a.push(req.query.type); w += ' AND type=$2'; } if (req.query.folder) { a.push(+req.query.folder); w += ` AND folder_id IN ${SUBTREE('$' + a.length)}`; }
   res.json(await q(`SELECT type, COALESCE(discipline,'') discipline, response, COUNT(*)::int n FROM documents WHERE ${w} GROUP BY 1,2,3`, a));
 }));
-app.post('/api/documents', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
+app.post('/api/documents', auth, need(...CAN_UPLOAD), withSrc, wrap(async (req, res) => {
   const { project_id, folder_id, type, title, description } = req.body; const discipline = DISC_EN[req.body.discipline] || req.body.discipline; const resp = req.body.response || ''; const nd0 = k => /^\d{4}-\d{2}-\d{2}$/.test(req.body[k] || '') ? req.body[k] : null; const ap0 = nd0('approval_at'), rj0 = nd0('rejection_at'), sb0 = nd0('submitted_at'); const sys0 = String(req.body.system || '').trim().slice(0, 40) || null, loc0 = String(req.body.location || '').trim().slice(0, 80) || null; const rev0 = req.body.rev === undefined || req.body.rev === '' ? 0 : +req.body.rev;
   if (!Number.isInteger(rev0) || rev0 < 0 || rev0 > 99) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'رقم الـ Rev غير صالح (0 إلى 99)' }); }
   if (!RESPONSES.includes(resp)) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'حالة غير صالحة' }); }
   if (!req.file || !project_id || !title || !TYPES[type]) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'الملف والمشروع والعنوان والنوع مطلوبة' }); }
-  const s = await stash(req.file);
+  const s = await stash(req.file); const ss = req.src ? await stash(req.src) : null;
   const af = folder_id ? +folder_id : await autoFolder(+project_id, type, discipline);
   const r = await tx(async t => {
     const code = await nextCode(t, +project_id, type);
     const id = (await t('INSERT INTO documents(project_id,folder_id,code,type,title,discipline,description,current_rev,created_by,response) VALUES($1,$2,$3,$4,$5,$6,$7,$10,$8,$9) RETURNING id',
       [+project_id, af, code, type, title, discipline || null, description || null, req.user.id, resp, rev0]))[0].id;
-    await addVersion(t, id, rev0, req.user.id, s, 'الإصدار الأول'); await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date, submitted_at=$5::date WHERE document_id=$2', [resp, id, ap0, rj0, sb0]); await t('UPDATE documents SET approval_at=$1::date, rejection_at=$2::date, submitted_at=$4::date, system=$5, location=$6 WHERE id=$3', [ap0, rj0, id, sb0, sys0, loc0]); return { id, code };
+    await addVersion(t, id, rev0, req.user.id, s, 'الإصدار الأول'); if (ss) await putSrc(t, id, rev0, ss); await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date, submitted_at=$5::date WHERE document_id=$2', [resp, id, ap0, rj0, sb0]); await t('UPDATE documents SET approval_at=$1::date, rejection_at=$2::date, submitted_at=$4::date, system=$5, location=$6 WHERE id=$3', [ap0, rj0, id, sb0, sys0, loc0]); return { id, code };
   });
   await audit(req.user.id, 'document_create', r.code + ' rev ' + rev0); res.json(r);
 }));
@@ -241,7 +249,7 @@ app.get('/api/documents/:id', auth, wrap(async (req, res) => {
   const d = await one(`SELECT d.*, to_char(d.submitted_at,'YYYY-MM-DD') submitted_at, to_char(d.due_at,'YYYY-MM-DD') due_at, to_char(d.approval_at,'YYYY-MM-DD') approval_at, to_char(d.rejection_at,'YYYY-MM-DD') rejection_at, (SELECT to_char(MAX(created_at),'YYYY-MM-DD') FROM versions WHERE document_id=d.id) uploaded_at, p.code project_code, f.name folder_name, u.full_name creator FROM documents d JOIN projects p ON p.id=d.project_id
     LEFT JOIN folders f ON f.id=d.folder_id JOIN users u ON u.id=d.created_by WHERE d.id=$1`, [+req.params.id]);
   if (!d) return res.status(404).json({ error: 'غير موجود' });
-  d.versions = (await q('SELECT v.id,v.rev,v.original_name,v.size,v.note,v.created_at,v.backend,v.response,v.ref,to_char(v.submitted_at,\'YYYY-MM-DD\') submitted_at,to_char(v.responded_at,\'YYYY-MM-DD\') responded_at,to_char(v.approval_at,\'YYYY-MM-DD\') approval_at,to_char(v.rejection_at,\'YYYY-MM-DD\') rejection_at,u.full_name uploader FROM versions v JOIN users u ON u.id=v.uploaded_by WHERE document_id=$1 ORDER BY rev DESC', [d.id])).map(v => ({ ...v, size: +v.size }));
+  d.versions = (await q('SELECT v.id,v.rev,v.original_name,v.size,v.note,v.created_at,v.backend,v.src_name,v.src_size,v.response,v.ref,to_char(v.submitted_at,\'YYYY-MM-DD\') submitted_at,to_char(v.responded_at,\'YYYY-MM-DD\') responded_at,to_char(v.approval_at,\'YYYY-MM-DD\') approval_at,to_char(v.rejection_at,\'YYYY-MM-DD\') rejection_at,u.full_name uploader FROM versions v JOIN users u ON u.id=v.uploaded_by WHERE document_id=$1 ORDER BY rev DESC', [d.id])).map(v => ({ ...v, size: +v.size, src_size: v.src_size == null ? null : +v.src_size }));
   d.reviews = await q('SELECT r.*,u.full_name reviewer FROM reviews r JOIN users u ON u.id=r.reviewer_id WHERE document_id=$1 ORDER BY r.id DESC', [d.id]);
   res.json(d);
 }));
@@ -306,17 +314,17 @@ app.delete('/api/folders/:id/purge', auth, need('admin', 'doc_controller'), wrap
 }));
 app.delete('/api/documents/:id/purge', auth, need('admin', 'doc_controller'), wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]); if (!d || !d.deleted_at) return res.status(404).json({ error: 'غير موجود' });
-  const vs = await q('SELECT backend, storage_key FROM versions WHERE document_id=$1', [d.id]); let failed = 0;
+  const vs = [...await q('SELECT backend, storage_key FROM versions WHERE document_id=$1', [d.id]), ...(await q('SELECT src_backend backend, src_key storage_key FROM versions WHERE document_id=$1 AND src_key IS NOT NULL', [d.id]))]; let failed = 0;
   for (const v of vs) { try { await storage.remove(v); } catch (e) { failed++; console.error('file delete failed', d.code, e.message); } }
   await tx(async t => { await t('DELETE FROM reviews WHERE document_id=$1', [d.id]); await t('DELETE FROM notifications WHERE document_id=$1', [d.id]); await t('DELETE FROM versions WHERE document_id=$1', [d.id]); await t('DELETE FROM documents WHERE id=$1', [d.id]); });
   await audit(req.user.id, 'document_purge', d.code + ' - ' + d.title + ' (' + vs.length + ' files' + (failed ? ', ' + failed + ' failed to delete from storage' : '') + ')'); res.json({ ok: true, files: vs.length, failed });
 }));
-app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
+app.post('/api/documents/:id/versions', auth, need(...CAN_UPLOAD), withSrc, wrap(async (req, res) => {
   const d = await one('SELECT * FROM documents WHERE id=$1', [+req.params.id]);
-  if (!d || !req.file) return res.status(400).json({ error: 'طلب غير صالح' });
-  if (d.status === 'under_review') { fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'المستند قيد المراجعة' }); }
-  const rev = d.current_rev + 1; const s = await stash(req.file);
-  await tx(async t => { await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date, submitted_at=$5::date WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$2)', [d.response, d.id, d.approval_at, d.rejection_at, d.submitted_at]); await addVersion(t, d.id, rev, req.user.id, s, req.body.note); await t("UPDATE documents SET current_rev=$1, status='draft', response='', submitted_at=NULL, due_at=NULL, approval_at=NULL, rejection_at=NULL, updated_at=now() WHERE id=$2", [rev, d.id]); });
+  if (!d || !req.file) { [req.file, req.src].forEach(f => f && fs.unlink(f.path, () => {})); return res.status(400).json({ error: 'طلب غير صالح' }); }
+  if (d.status === 'under_review') { [req.file, req.src].forEach(f => f && fs.unlink(f.path, () => {})); return res.status(400).json({ error: 'المستند قيد المراجعة' }); }
+  const rev = d.current_rev + 1; const s = await stash(req.file); const ss = req.src ? await stash(req.src) : null;
+  await tx(async t => { await t('UPDATE versions SET response=$1, approval_at=$3::date, rejection_at=$4::date, submitted_at=$5::date WHERE id=(SELECT MAX(id) FROM versions WHERE document_id=$2)', [d.response, d.id, d.approval_at, d.rejection_at, d.submitted_at]); await addVersion(t, d.id, rev, req.user.id, s, req.body.note); if (ss) await putSrc(t, d.id, rev, ss); await t("UPDATE documents SET current_rev=$1, status='draft', response='', submitted_at=NULL, due_at=NULL, approval_at=NULL, rejection_at=NULL, updated_at=now() WHERE id=$2", [rev, d.id]); });
   await audit(req.user.id, 'version_add', `${d.code} rev ${rev}`); res.json({ rev });
 }));
 app.patch('/api/versions/:id', auth, need(...CAN_UPLOAD), wrap(async (req, res) => {
@@ -351,6 +359,31 @@ app.get('/api/versions/:id/download', auth, wrap(async (req, res) => {
   const stream = await storage.get(v);
   res.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(v.original_name));
   res.setHeader('Content-Type', v.mime || 'application/octet-stream'); stream.pipe(res);
+}));
+
+app.post('/api/versions/:id/source', auth, need(...CAN_UPLOAD), upload.single('file'), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.code FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]);
+  if (!v || !req.file) { if (req.file) fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'طلب غير صالح' }); }
+  if (!SRC_EXT.test(Buffer.from(req.file.originalname, 'latin1').toString('utf8'))) { fs.unlink(req.file.path, () => {}); return res.status(400).json({ error: 'ملف الأوتوكاد يجب أن يكون DWG أو DXF أو DWF أو ZIP' }); }
+  const old = v.src_key ? { backend: v.src_backend, storage_key: v.src_key } : null;
+  const s = await stash(req.file); await q('UPDATE versions SET src_name=$2, src_backend=$3, src_key=$4, src_size=$5, src_mime=$6 WHERE id=$1', [v.id, s.orig, s.backend, s.key, s.size, s.mime]);
+  if (old) { try { await storage.remove(old); } catch (e) { console.error(e.message); } }
+  await audit(req.user.id, 'source_add', `${v.code} rev ${v.rev}: ${s.orig}`); res.json({ ok: true, name: s.orig, size: s.size });
+}));
+app.get('/api/versions/:id/source', auth, wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.code FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]);
+  if (!v || !v.src_key) return res.status(404).json({ error: 'غير موجود' });
+  await audit(req.user.id, 'download', `${v.code} rev ${v.rev} (source)`);
+  const stream = await storage.get({ backend: v.src_backend, storage_key: v.src_key });
+  res.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent(v.src_name));
+  res.setHeader('Content-Type', v.src_mime || 'application/octet-stream'); stream.pipe(res);
+}));
+app.delete('/api/versions/:id/source', auth, need(...CAN_UPLOAD), wrap(async (req, res) => {
+  const v = await one('SELECT v.*,d.code FROM versions v JOIN documents d ON d.id=v.document_id WHERE v.id=$1', [+req.params.id]);
+  if (!v || !v.src_key) return res.status(404).json({ error: 'غير موجود' });
+  try { await storage.remove({ backend: v.src_backend, storage_key: v.src_key }); } catch (e) { console.error(e.message); }
+  await q('UPDATE versions SET src_name=NULL, src_backend=NULL, src_key=NULL, src_size=NULL, src_mime=NULL WHERE id=$1', [v.id]);
+  await audit(req.user.id, 'source_remove', `${v.code} rev ${v.rev}`); res.json({ ok: true });
 }));
 
 // ---------- approval cycle ----------
@@ -402,7 +435,7 @@ const prOut = (r, u) => { const items = typeof r.items === 'string' ? JSON.parse
   if (u) { o.can_edit = prCanEdit(r, u); o.can_attach = PR_ROLES.includes(u.role) && (!r.att_name || o.can_edit); } return o; };
 const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const snapOf = c => JSON.stringify({ number: c.number, category: c.category, discipline: c.discipline || DCODE[String(c.number).split('-')[1]] || '', pr_date: typeof c.pr_date === 'string' ? c.pr_date.slice(0, 10) : new Date(c.pr_date).toISOString().slice(0, 10), requester_name: c.requester_name || '', requester_title: c.requester_title || '', supplier: c.supplier || '', manager: c.manager || '', notes: c.notes || '', status: c.status, project_name: c.project_name || '', items: cleanItems(typeof c.items === 'string' ? JSON.parse(c.items) : c.items) });
-const supaUsedAll = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(size),0) FROM pr_versions WHERE backend='supabase' AND deleted_at IS NULL) + (SELECT COALESCE(SUM(size),0) FROM dn_versions WHERE backend='supabase' AND deleted_at IS NULL) b")).b;
+const supaUsedAll = async () => +(await one("SELECT (SELECT COALESCE(SUM(size),0) FROM versions WHERE backend='supabase') + (SELECT COALESCE(SUM(src_size),0) FROM versions WHERE src_backend='supabase') + (SELECT COALESCE(SUM(size),0) FROM pr_versions WHERE backend='supabase' AND deleted_at IS NULL) + (SELECT COALESCE(SUM(size),0) FROM dn_versions WHERE backend='supabase' AND deleted_at IS NULL) b")).b;
 // freeze the current state of a non-draft PR as a new version (hash-chained); the PDF snapshot is rendered from the frozen data
 async function prSnapshot(prId, user, why) {
   const c = await one(`${PRSEL} WHERE p.id=$1`, [prId]); const data = snapOf(c); const last = await one('SELECT version,hash FROM pr_versions WHERE pr_id=$1 ORDER BY version DESC LIMIT 1', [prId]);
@@ -722,7 +755,7 @@ if (process.env.PURGE_PROJECT) (async () => {
     const p = await one('SELECT * FROM projects WHERE name=$1 OR code=$1', [needle]);
     if (!p) { console.log('PURGE_PROJECT: not found:', needle); return; }
     const docs = await q('SELECT id,code,title FROM documents WHERE project_id=$1', [p.id]);
-    const vers = await q('SELECT v.backend,v.storage_key FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.project_id=$1 AND v.storage_key IS NOT NULL', [p.id]);
+    const vers = await q('SELECT v.backend,v.storage_key FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.project_id=$1 AND v.storage_key IS NOT NULL UNION ALL SELECT v.src_backend, v.src_key FROM versions v JOIN documents d ON d.id=v.document_id WHERE d.project_id=$1 AND v.src_key IS NOT NULL', [p.id]);
     const prs = await q('SELECT id,number FROM purchase_requests WHERE project_id=$1', [p.id]);
     const dns = await q('SELECT id,serial FROM delivery_notes WHERE project_id=$1', [p.id]);
     const attRows = await q(`SELECT att_backend b, att_key k FROM purchase_requests WHERE project_id=$1 AND att_key IS NOT NULL UNION ALL SELECT backend, storage_key FROM pr_versions v JOIN purchase_requests p2 ON p2.id=v.pr_id WHERE p2.project_id=$1 AND v.storage_key IS NOT NULL UNION ALL SELECT backend, storage_key FROM dn_versions v JOIN delivery_notes d2 ON d2.id=v.dn_id WHERE d2.project_id=$1 AND v.storage_key IS NOT NULL`, [p.id]);
