@@ -631,6 +631,36 @@ app.post('/api/delivery-notes', auth, need(...PR_ROLES), wrap(async (req, res) =
   const r = await one(`INSERT INTO delivery_notes(project_id,pr_id,pr_number,serial,material_type,dn_date,receiver_name,receiver_title,manager,notes,status,items,created_by) VALUES($1,$2,$3,$4,$5,$6::date,$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING id`, [pid, pr0.id, pr0.number, serial, f.material_type, f.dn_date, f.receiver_name, f.receiver_title, f.manager, f.notes, f.status, f.items, req.user.id]);
   await audit(req.user.id, 'dn_create', `${serial} (${pr0.number})`); if (f.status !== 'draft') { const sv = await dnSnapshot(r.id, req.user, 'إنشاء'); bgDnPdf(sv.id); } res.json({ id: r.id, serial });
 }));
+app.post('/api/delivery-notes/import', auth, need(...PR_ROLES), upload.array('files', 60), wrap(async (req, res) => {
+  const files = req.files || []; const cleanup = () => files.forEach(f => fs.unlink(f.path, () => {}));
+  try {
+    const pid = +req.body.project_id; const pr = await one('SELECT id,code FROM projects WHERE id=$1', [pid]); if (!pr) return res.status(400).json({ error: 'اختر المشروع' }); if (!files.length) return res.status(400).json({ error: 'اختر ملفاً واحداً على الأقل' });
+    const status = PR_STATUS.includes(req.body.status) ? req.body.status : 'received';
+    const mf = path.join(DATA, 'tmp', 'm' + crypto.randomBytes(6).toString('hex') + '.json'); fs.mkdirSync(path.dirname(mf), { recursive: true });
+    fs.writeFileSync(mf, JSON.stringify(files.map(f => ({ path: f.path, name: Buffer.from(f.originalname, 'latin1').toString('utf8') }))));
+    const out = await new Promise((ok, no) => execFile('python3', [path.join(__dirname, 'dn_parse.py'), mf], { timeout: 100000, maxBuffer: 50e6 }, (e, so) => { fs.unlink(mf, () => {}); e ? no(new Error('تعذر قراءة الملفات')) : ok(JSON.parse(so)); }));
+    const results = []; let imported = 0;
+    for (const f of out) {
+      if (f.error) { results.push({ file: f.file, state: 'error', reason: f.error }); continue; }
+      for (const d of f.dns) {
+        const row = { file: f.file, number: d.pr_number };
+        const pr0 = await one('SELECT id,number FROM purchase_requests WHERE project_id=$1 AND number=$2 AND deleted_at IS NULL', [pid, d.pr_number]);
+        if (!pr0) { results.push({ ...row, state: 'error', reason: 'لا يوجد طلب شراء بهذا الرقم في المشروع. استورد طلب الشراء أولاً' }); continue; }
+        const items = cleanDnItems(d.items); if (!items.length) { results.push({ ...row, state: 'error', reason: 'لا توجد بنود' }); continue; }
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(d.dn_date || '') ? d.dn_date : null;
+        const dup = await one(`SELECT serial FROM delivery_notes WHERE pr_id=$1 AND deleted_at IS NULL AND dn_date=COALESCE($2::date,dn_date) AND items=$3::jsonb`, [pr0.id, date, JSON.stringify(items)]);
+        if (dup) { results.push({ ...row, state: 'dup', reason: 'مستورد مسبقاً (' + dup.serial + ')' }); continue; }
+        const rows = await q(`SELECT serial FROM delivery_notes WHERE project_id=$1 AND serial LIKE $2`, [pid, pr.code + '-DN-%']); let mx = 0;
+        for (const r of rows) { const m = String(r.serial).slice(pr.code.length + 4).match(/^(\d+)$/); if (m) mx = Math.max(mx, +m[1]); }
+        const serial = `${pr.code}-DN-${String(mx + 1).padStart(3, '0')}`;
+        const r = await one(`INSERT INTO delivery_notes(project_id,pr_id,pr_number,serial,material_type,dn_date,receiver_name,receiver_title,manager,notes,status,items,created_by) VALUES($1,$2,$3,$4,$5,COALESCE($6::date,CURRENT_DATE),$7,$8,$9,$10,$11,$12::jsonb,$13) RETURNING id`, [pid, pr0.id, pr0.number, serial, String(d.material_type || '').slice(0, 300), date, String(d.receiver_name || '').slice(0, 120), String(d.receiver_title || '').slice(0, 120), String(d.manager || '').slice(0, 120), String(d.notes || '').slice(0, 2000), status, JSON.stringify(items), req.user.id]);
+        if (status !== 'draft') { const sv = await dnSnapshot(r.id, req.user, 'استيراد'); bgDnPdf(sv.id); }
+        imported++; results.push({ ...row, state: 'ok', id: r.id, serial, items: items.length, warn: date ? '' : 'التاريخ غير مقروء، استُخدم تاريخ اليوم' });
+      }
+    }
+    await audit(req.user.id, 'dn_import', `${imported} من ${results.length}`); res.json({ imported, results });
+  } finally { cleanup(); }
+}));
 app.get('/api/delivery-notes/:id', auth, wrap(async (req, res) => { const r = await one(`${DNSEL} WHERE d.id=$1 AND d.deleted_at IS NULL`, [+req.params.id]); if (!r) return res.status(404).json({ error: 'غير موجود' });
   const o = dnOut(r, req.user); const lv = await one('SELECT version,data_text FROM dn_versions WHERE dn_id=$1 ORDER BY version DESC LIMIT 1', [r.id]);
   o.integrity = !lv ? (r.status === 'draft' ? 'draft' : 'none') : (!lv.data_text ? 'unknown' : ((a, b) => { a = JSON.parse(a); b = JSON.parse(b); delete a.project_name; delete b.project_name; return JSON.stringify(a) === JSON.stringify(b); })(lv.data_text, dnSnapOf(r)) ? 'ok' : 'mismatch'); res.json(o); }));
