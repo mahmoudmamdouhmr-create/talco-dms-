@@ -80,6 +80,7 @@ app.post('/api/login', wrap(async (req, res) => {
   const token = crypto.randomBytes(32).toString('hex');
   await q('INSERT INTO sessions VALUES($1,$2,$3)', [token, u.id, Date.now() + 7 * 864e5]);
   res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', secure: process.env.NODE_ENV === 'production', maxAge: 7 * 864e5 });
+  await q('UPDATE users SET last_login_at=now(), last_login_ip=$1 WHERE id=$2', [String(req.ip || '').replace(/^::ffff:/, '').slice(0, 64), u.id]);
   await audit(u.id, 'login'); res.json({ id: u.id, username: u.username, full_name: u.full_name, role: u.role });
 }));
 app.post('/api/logout', auth, wrap(async (req, res) => { SC.delete(req.cookies.sid); await q('DELETE FROM sessions WHERE token=$1', [req.cookies.sid]); res.clearCookie('sid'); res.json({ ok: true }); }));
@@ -91,7 +92,7 @@ app.post('/api/me/password', auth, wrap(async (req, res) => {
 }));
 
 // ---------- users (admin) ----------
-app.get('/api/users', auth, wrap(async (req, res) => res.json(await q('SELECT id,username,full_name,role,active FROM users ORDER BY full_name'))));
+app.get('/api/users', auth, wrap(async (req, res) => res.json(await q(req.user.role === 'admin' ? 'SELECT id,username,full_name,role,active,last_login_at,last_login_ip FROM users WHERE deleted_at IS NULL ORDER BY full_name' : 'SELECT id,username,full_name,role,active FROM users WHERE deleted_at IS NULL ORDER BY full_name'))));
 app.post('/api/users', auth, need('admin'), wrap(async (req, res) => {
   const { username, full_name, password, role } = req.body;
   if (!username || !full_name || !password || password.length < 8 || !['admin', 'doc_controller', 'engineer', 'viewer'].includes(role)) return res.status(400).json({ error: 'بيانات غير صالحة' });
@@ -106,6 +107,17 @@ app.patch('/api/users/:id', auth, need('admin'), wrap(async (req, res) => {
   if (password) { if (password.length < 8) return res.status(400).json({ error: 'كلمة المرور قصيرة' }); await q('UPDATE users SET password_hash=$1 WHERE id=$2', [hash(password), id]); }
   if (full_name) await q('UPDATE users SET full_name=$1 WHERE id=$2', [full_name, id]);
   await audit(req.user.id, 'user_update', String(id)); res.json({ ok: true });
+}));
+// delete a user: the login is removed and the username is freed; their name stays on past documents and logs
+app.delete('/api/users/:id', auth, need('admin'), wrap(async (req, res) => {
+  const id = +req.params.id;
+  if (id === req.user.id) return res.status(400).json({ error: 'لا يمكنك حذف حسابك' });
+  const u = await one('SELECT * FROM users WHERE id=$1 AND deleted_at IS NULL', [id]);
+  if (!u) return res.status(404).json({ error: 'غير موجود' });
+  if (u.role === 'admin' && u.active && (await one("SELECT COUNT(*)::int c FROM users WHERE role='admin' AND active=1 AND deleted_at IS NULL AND id<>$1", [id])).c === 0) return res.status(400).json({ error: 'لا يمكن حذف آخر مدير للنظام' });
+  await q("UPDATE users SET active=0, deleted_at=now(), username='deleted_'||id, password_hash='!deleted', last_login_ip=NULL WHERE id=$1", [id]);
+  await q('DELETE FROM sessions WHERE user_id=$1', [id]); SC.clear();
+  await audit(req.user.id, 'user_delete', u.username); res.json({ ok: true });
 }));
 
 
